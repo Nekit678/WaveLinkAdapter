@@ -7,3 +7,4 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+/docs/ARCHITECTURE_PLAN.ru.md
