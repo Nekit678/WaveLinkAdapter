@@ -12,6 +12,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import websockets
 from websockets.asyncio.server import ServerConnection
 
+from tests.test_transport import (
+    ADDRESS,
+    OTHER,
+    FakeWaveLinkSocket,
+    pause_close,
+)
 from wavelink_adapter import WaveLinkAdapter
 from wavelink_adapter.api import (
     ApplicationInfo,
@@ -22,12 +28,6 @@ from wavelink_adapter.api import (
     WaveLinkTimeoutError,
 )
 from wavelink_adapter.runtime import Runtime
-from tests.test_transport import (
-    ADDRESS,
-    OTHER,
-    FakeWaveLinkSocket,
-    pause_close,
-)
 from wavelink_adapter.transport import Transport, TransportStopped
 
 
@@ -310,24 +310,36 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(adapter.api.session.phase, "stopped")
 
     async def test_failed_connection_without_retries_is_terminal(self) -> None:
-        adapter = WaveLinkAdapter(addresses=lambda: [], auto_reconnect=False)
+        adapter = WaveLinkAdapter(addresses=list, auto_reconnect=False)
         async with (
             asyncio.timeout(2),
             aclosing(adapter.api.stream_sessions()) as sessions,
         ):
             self.assertEqual((await anext(sessions)).phase, "disconnected")
             async with adapter as api:
-                self.assertEqual((await anext(sessions)).phase, "failed")
-                self.assertEqual((await anext(sessions)).phase, "stopped")
-                with self.assertRaises(WaveLinkDisconnectedError):
+                with self.assertRaisesRegex(
+                    WaveLinkDisconnectedError, "No candidate addresses"
+                ):
+                    await api.wait_until_ready()
+                failed = await anext(sessions)
+                self.assertEqual(failed.phase, "failed")
+                terminal = await anext(sessions)
+                self.assertEqual(terminal.phase, "stopped")
+                self.assertEqual(terminal.reason, failed.reason)
+                self.assertEqual(terminal, api.session)
+                with self.assertRaisesRegex(
+                    WaveLinkDisconnectedError, "No candidate addresses"
+                ):
                     await api.wait_until_ready()
 
     async def test_partial_startup_failure_stops_the_session(self) -> None:
         before = asyncio.all_tasks()
         adapter = WaveLinkAdapter()
-        with patch.object(Transport, "start", side_effect=RuntimeError("start failed")):
-            with self.assertRaisesRegex(RuntimeError, "start failed"):
-                await adapter.start()
+        with (
+            patch.object(Transport, "start", side_effect=RuntimeError("start failed")),
+            self.assertRaisesRegex(RuntimeError, "start failed"),
+        ):
+            await adapter.start()
         self.assertEqual(adapter.api.session.phase, "stopped")
         self.assertFalse(asyncio.all_tasks() - before)
         with self.assertRaises(WaveLinkDisconnectedError):

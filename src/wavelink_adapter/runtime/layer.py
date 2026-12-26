@@ -29,6 +29,7 @@ from ..protocol import (
     prepare_revision_three_call,
 )
 from ..protocol.models import JsonModel, SubscriptionUpdate
+from ..rpc_errors import RequestError
 from .events import EventDispatcher, EventHandler, TypedEventHandler
 from .session import SessionMonitor, SessionStatus, restoration_result
 from .state import CACHED_READS, State, StateSnapshot
@@ -172,7 +173,9 @@ class Runtime:
 
     def _check_open(self) -> None:
         if self._stopped:
-            raise RuntimeStopped
+            raise RuntimeStopped(
+                self._sessions.current.reason or "Wave Link session closed"
+            )
 
     def start(self) -> None:
         """Start watching for connections after Messaging has started."""
@@ -200,7 +203,10 @@ class Runtime:
         if self._stopped:
             return
         self._stopped = True
-        self._reset_session(SessionStatus("stopped"))
+        # A one-shot connection can fail and stop before a readiness waiter runs.
+        self._reset_session(
+            SessionStatus("stopped", reason=self._sessions.current.reason)
+        )
         self._subscriptions = Subscriptions()
         self._early_notification = None
         self._events.close()
@@ -283,6 +289,7 @@ class Runtime:
                 )
                 return
 
+        self._subscriptions.begin_session(revision_three=self._state.revision_three)
         results = []
         for method, params in self._subscriptions.restoration():
             if connection_id != self._connection_id:
@@ -299,7 +306,7 @@ class Runtime:
                         )
                     )
                 return
-            except Exception as exc:
+            except (ContractError, RequestError, TimeoutError) as exc:
                 results.append(restoration_result(params, exc))
                 _logger.warning(
                     "Could not restore %s on connection %d: %s",
@@ -402,14 +409,10 @@ class Runtime:
         # Commit before yielding to the caller. A Disconnected following this
         # response can already be waiting for the session reader.
         if isinstance(params, (SetPluginInfoParams, SubscriptionUpdate)):
-            with self._subscriptions.pending_change(
-                params, revision_three=self._state.revision_three
-            ) as order:
+            with self._subscriptions.pending_change(params) as order:
                 result = await call
                 if connection_id == self._connection_id:
-                    self._subscriptions.remember(
-                        params, order, revision_three=self._state.revision_three
-                    )
+                    self._subscriptions.remember(params, order)
                 return result
         return await call
 

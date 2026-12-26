@@ -6,9 +6,9 @@ from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
 from typing import TypeVar
 
-from ..messaging import InvalidResponseError, RpcError, SendError
 from ..protocol import ContractError
 from ..protocol.models import WaveLinkSchemaError
+from ..rpc_errors import InvalidResponseError, RpcError, SendError
 
 T = TypeVar("T")
 

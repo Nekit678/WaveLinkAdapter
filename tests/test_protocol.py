@@ -44,6 +44,8 @@ from wavelink_adapter.protocol import (
     WaveLinkEvent,
     WindowMode,
     WindowModeSettings,
+    decode_params,
+    encode_result,
 )
 from wavelink_adapter.protocol.models import (
     ApplicationInfo,
@@ -513,14 +515,29 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         for method, event, data, expected in cases:
             with self.subTest(method=method):
                 self.port.call.return_value = data
-                self.assertEqual(
-                    await self.protocol.call(DynamicMethod(method)), expected
-                )
+                result = await self.protocol.call(DynamicMethod(method))
+                self.assertEqual(result, expected)
+                self.assertEqual(encode_result(method, result), data)
                 self.port.call.assert_awaited_with(method, None, timeout=None)
                 self.port.next_notification.return_value = Notification(1, event, data)
                 self.assertEqual(
                     (await self.protocol.next_notification()).event, expected
                 )
+
+    def test_gateway_handles_empty_collections_and_unregistered_json(self) -> None:
+        self.assertEqual(encode_result("getSoundCategories", []), {"categories": []})
+        empty: tuple[JsonValue, ...] = (None, {}, [])
+        for params in empty:
+            self.assertIsNone(decode_params("getChannels", params))
+        with self.assertRaises(WaveLinkSchemaError):
+            decode_params("getChannels", {"extra": True})
+        with self.assertRaises(WaveLinkSchemaError):
+            decode_params("setChannel", {"level": "loud"})
+        with self.assertRaises(WaveLinkSchemaError):
+            decode_params("setMix", [])
+        raw: JsonValue = [True, {"nested": None}]
+        self.assertEqual(decode_params("custom", raw), raw)
+        self.assertEqual(encode_result("custom", raw), raw)
 
     async def test_sound_changes_distinguish_omitted_and_cleared_category(self) -> None:
         patches: list[dict[str, JsonValue]] = [
@@ -699,6 +716,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(update=update):
                 self.port.call.return_value = payload
+                self.assertEqual(decode_params(method, update.to_dict()), update)
                 self.assertEqual(
                     await self.protocol.call(DynamicMethod(method), update), update
                 )

@@ -53,6 +53,8 @@ from .contracts import (
     MethodResult,
     SetPluginInfoParams,
     WaveLinkEvent,
+    decode_params,
+    encode_result,
 )
 from .layer import (
     ContractError,
@@ -109,5 +111,7 @@ __all__ = [
     "WindowMode",
     "WindowModeSettings",
     "application_info_from_probe",
+    "decode_params",
+    "encode_result",
     "prepare_revision_three_call",
 ]

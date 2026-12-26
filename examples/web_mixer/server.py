@@ -12,15 +12,17 @@ import json
 import logging
 import mimetypes
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.typing import Origin
 
@@ -28,8 +30,6 @@ from wavelink_adapter import WaveLinkAdapter
 from wavelink_adapter.api import (
     JsonModel,
     JsonValue,
-    MainOutput,
-    OutputDeviceUpdate,
     SessionStatus,
     WaveLinkDisconnectedError,
     WaveLinkProtocolError,
@@ -37,9 +37,12 @@ from wavelink_adapter.api import (
     WaveLinkSendError,
     WaveLinkTimeoutError,
 )
-from wavelink_adapter.protocol import METHOD_REGISTRY, NOTIFICATION_REGISTRY
+from wavelink_adapter.protocol import (
+    NOTIFICATION_REGISTRY,
+    decode_params,
+    encode_result,
+)
 from wavelink_adapter.wave_link import discover_addresses
-
 
 JsonRpcId = str | int | None
 JsonObject = dict[str, Any]
@@ -54,16 +57,6 @@ DEFAULT_ORIGINS: tuple[Origin | re.Pattern[str] | None, ...] = (
     LOCAL_BROWSER_ORIGIN,
 )
 DEFAULT_WEB_ROOT = Path(__file__).with_name("web")
-
-# The typed API unwraps these collections, including empty ones.
-COLLECTION_KEYS = {
-    "getChannels": "channels",
-    "getMixes": "mixes",
-    "getInputDevices": "inputDevices",
-    "getRemoteMixers": "remoteMixers",
-    "getSounds": "sounds",
-    "getSoundCategories": "categories",
-}
 
 
 class _UnknownServerMethod(Exception):
@@ -112,8 +105,8 @@ class WaveLinkWebSocketServer:
             raise ValueError("connect_retry_delay must be greater than zero")
         if event_queue_size <= 0:
             raise ValueError("event_queue_size must be greater than zero")
-        if max_concurrent_requests <= 0:
-            raise ValueError("max_concurrent_requests must be greater than zero")
+        if type(max_concurrent_requests) is not int or max_concurrent_requests <= 0:
+            raise ValueError("max_concurrent_requests must be a positive integer")
         if max_message_size <= 0:
             raise ValueError("max_message_size must be greater than zero")
 
@@ -183,6 +176,19 @@ class WaveLinkWebSocketServer:
 
     async def close(self) -> None:
         """Stop the listener, clients, background work, and the adapter."""
+        cleanup = asyncio.create_task(self._close())
+        cancelled = None
+        while not cleanup.done():
+            try:
+                # The listener must finish joining client tasks before adapter.stop().
+                await asyncio.wait([cleanup])
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        cleanup.result()
+        if cancelled is not None:
+            raise cancelled
+
+    async def _close(self) -> None:
         background = tuple(
             task for task in (self._connect_task, self._event_task) if task is not None
         )
@@ -193,17 +199,17 @@ class WaveLinkWebSocketServer:
 
         server = self._server
         self._server = None
-        if server is not None:
-            server.close(close_connections=True)
-            await server.wait_closed()
-
-        if background:
-            await asyncio.gather(*background, return_exceptions=True)
-
-        self._sessions.clear()
-        self._event_queue = None
-        self._unregister_event_handlers()
-        await self.adapter.stop()
+        try:
+            if server is not None:
+                server.close(close_connections=True)
+                await server.wait_closed()
+        finally:
+            if background:
+                await asyncio.gather(*background, return_exceptions=True)
+            self._sessions.clear()
+            self._event_queue = None
+            self._unregister_event_handlers()
+            await self.adapter.stop()
 
     async def serve_forever(self) -> None:
         await self.start()
@@ -265,12 +271,16 @@ class WaveLinkWebSocketServer:
     ) -> None:
         try:
             await session.send(payload)
+        except (ConnectionClosed, OSError):
+            self._sessions.discard(session)
         except Exception:
+            self._logger.exception("Could not send a web response")
             self._sessions.discard(session)
 
     async def _handle_connection(self, connection: ServerConnection) -> None:
         session = _ClientSession(connection, self.max_concurrent_requests)
         self._sessions.add(session)
+        closed = asyncio.create_task(connection.wait_closed())
         try:
             await session.send(
                 {
@@ -280,15 +290,23 @@ class WaveLinkWebSocketServer:
                 }
             )
             async for raw in connection:
+                # Bound buffered messages as well as RPCs. A disconnect must wake
+                # this reader even if all active calls have no deadline.
+                if len(session.tasks) >= self.max_concurrent_requests:
+                    await asyncio.wait(
+                        (*session.tasks, closed), return_when=asyncio.FIRST_COMPLETED
+                    )
+                if closed.done():
+                    break
                 task = asyncio.create_task(self._handle_message(session, raw))
                 session.tasks.add(task)
                 task.add_done_callback(session.tasks.discard)
         finally:
             self._sessions.discard(session)
+            closed.cancel()
             for task in tuple(session.tasks):
                 task.cancel()
-            if session.tasks:
-                await asyncio.gather(*session.tasks, return_exceptions=True)
+            await asyncio.gather(closed, *session.tasks, return_exceptions=True)
 
     def _process_http_request(
         self, connection: ServerConnection, request: Request
@@ -330,9 +348,12 @@ class WaveLinkWebSocketServer:
                 "text/plain",
             )
 
-        content_type = (
-            mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
-        )
+        if candidate.suffix.lower() == ".js":
+            content_type = "text/javascript"
+        else:
+            content_type = (
+                mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+            )
         return self._http_response(
             HTTPStatus.OK, body, content_type, cache_control="no-cache"
         )
@@ -356,28 +377,45 @@ class WaveLinkWebSocketServer:
         return Response(status.value, status.phrase, headers, body)
 
     async def _handle_message(self, session: _ClientSession, raw: str | bytes) -> None:
-        async with session.semaphore:
-            response = await self.process_message(raw)
-            if response is not None:
-                await self._safe_send(session, response)
+        response = await self._process_message(raw, session.semaphore)
+        if response is not None:
+            await self._safe_send(session, response)
 
     async def process_message(
         self, raw: str | bytes
     ) -> JsonObject | list[JsonObject] | None:
         """Process one JSON-RPC message; public to simplify transport-free tests."""
+        return await self._process_message(
+            raw, asyncio.Semaphore(self.max_concurrent_requests)
+        )
+
+    async def _process_message(
+        self, raw: str | bytes, slots: asyncio.Semaphore
+    ) -> JsonObject | list[JsonObject] | None:
         try:
             payload = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        except (ValueError, RecursionError, TypeError):
             return self._error(None, -32700, "Parse error")
 
-        if isinstance(payload, list):
-            if not payload:
-                return self._error(None, -32600, "Invalid Request")
-            responses = await asyncio.gather(
-                *(self._process_request(item) for item in payload)
-            )
-            return [response for response in responses if response is not None] or None
-        return await self._process_request(payload)
+        if not isinstance(payload, list):
+            async with slots:
+                return await self._process_request(payload)
+        if not payload:
+            return self._error(None, -32600, "Invalid Request")
+
+        responses: list[JsonObject | None] = [None] * len(payload)
+
+        async def run(index: int, request: Any) -> None:
+            responses[index] = await self._process_request(request)
+
+        # Acquire before spawning so a large batch cannot create a task per
+        # waiting request. Index responses to preserve the browser's order.
+        async with asyncio.TaskGroup() as group:
+            for index, request in enumerate(payload):
+                await slots.acquire()
+                task = group.create_task(run(index, request))
+                task.add_done_callback(lambda _: slots.release())
+        return [response for response in responses if response is not None] or None
 
     async def _process_request(self, request: Any) -> JsonObject | None:
         if not isinstance(request, dict):
@@ -457,37 +495,8 @@ class WaveLinkWebSocketServer:
         if method.startswith("server."):
             raise _UnknownServerMethod(method)
 
-        result = await self.api.call(method, self._rpc_params(method, params))
-        if isinstance(result, JsonModel):
-            return result.to_dict()
-        if isinstance(result, list):
-            items: list[JsonValue] = [
-                item.to_dict() if isinstance(item, JsonModel) else item
-                for item in result
-            ]
-            key = COLLECTION_KEYS.get(method)
-            return {key: items} if key else items
-        return result
-
-    @classmethod
-    def _rpc_params(cls, method: str, params: JsonValue) -> JsonModel | JsonValue:
-        contract = METHOD_REGISTRY.get(method)
-        if contract is None:
-            return params
-        if not contract.parameter_types:
-            cls._require_empty_params(params)
-            return None
-        if not isinstance(params, dict):
-            raise ValueError(f"{method} requires an object")
-
-        # Older Wave Link versions also accept a direct output or device update.
-        if method == "setOutputDevice" and not (
-            "mainOutput" in params or "outputDevice" in params
-        ):
-            if "outputDeviceId" in params or "outputId" in params:
-                return MainOutput.from_dict(params)
-            return OutputDeviceUpdate.from_dict(params)
-        return contract.parameter_types[0].from_dict(params)
+        result = await self.api.call(method, decode_params(method, params))
+        return encode_result(method, result)
 
     @staticmethod
     def _require_empty_params(params: Any) -> None:

@@ -63,6 +63,12 @@ class APIBoundaryTests(unittest.IsolatedAsyncioTestCase):
             events.extend(get_args(get_type_hints(signature)["method"]))
         self.assertCountEqual(events, NOTIFICATION_REGISTRY)
 
+    def test_public_method_annotations_resolve_at_runtime(self) -> None:
+        for name, operation in inspect.getmembers(WaveLinkAPI, inspect.isfunction):
+            if not name.startswith("_"):
+                with self.subTest(method=name):
+                    self.assertIn("return", get_type_hints(operation))
+
     async def test_only_a_runtime_port_is_required(self) -> None:
         port = AsyncMock(spec_set=RuntimePort)
         api = WaveLinkAPI(port)

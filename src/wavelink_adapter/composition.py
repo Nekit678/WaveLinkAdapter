@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Sequence
 from types import TracebackType
 
+from ._tasks import finish_task
 from .api import WaveLinkAPI
 from .api.errors import public_errors
 from .messaging import Messaging
@@ -96,17 +97,7 @@ class WaveLinkAdapter:
         self._transport.request_stop()
         # Keep each caller's handler context. A handler can itself request a
         # stop while an external caller is waiting for that handler to finish.
-        cleanup = asyncio.create_task(self._stop_layers())
-        cancelled = None
-        while not cleanup.done():
-            try:
-                # Cancelling wait() leaves the cleanup task running.
-                await asyncio.wait([cleanup])
-            except asyncio.CancelledError as exc:
-                cancelled = exc
-        cleanup.result()
-        if cancelled is not None:
-            raise cancelled
+        await finish_task(asyncio.create_task(self._stop_layers()))
 
     async def _stop_layers(self) -> None:
         try:

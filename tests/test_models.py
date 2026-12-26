@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from wavelink_adapter import (
     ApplicationInfo,
@@ -13,6 +13,7 @@ from wavelink_adapter import (
     FocusedAppChanged,
     Input,
     InputDevice,
+    JsonModel,
     JsonValue,
     LevelValue,
     Output,
@@ -24,6 +25,29 @@ from wavelink_adapter import (
 
 
 class ModelTests(unittest.TestCase):
+    def test_custom_model_validates_and_round_trips_typed_dictionaries(self) -> None:
+        @dataclass
+        class Extension(JsonModel):
+            labels: dict[str, str]
+            channels: dict[str, Channel] | None = None
+
+        labels = {"mic": "Microphone"}
+        extension = Extension(labels, {"mic": Channel("mic")})
+        labels.clear()
+        payload = {"labels": {"mic": "Microphone"}, "channels": {"mic": {"id": "mic"}}}
+        self.assertEqual(extension.to_dict(), payload)
+        self.assertEqual(Extension.from_dict(payload), extension)
+        with self.assertRaisesRegex(WaveLinkSchemaError, r"labels\.mic"):
+            Extension.from_dict({"labels": {"mic": 1}})
+        with self.assertRaisesRegex(WaveLinkSchemaError, "labels"):
+            Extension.from_dict({"labels": {1: "not a string key"}})
+        with self.assertRaisesRegex(WaveLinkSchemaError, "labels"):
+            Extension.from_dict({"labels": []})
+        assert extension.channels is not None
+        extension.channels["mic"].level = float("nan")
+        with self.assertRaisesRegex(WaveLinkSchemaError, r"channels\.mic\.level"):
+            extension.to_dict()
+
     def test_revision_three_metadata_and_extensions_round_trip(self) -> None:
         entry: dict[str, JsonValue] = {"threshold": 0.4}
         gain = LevelValue(1, unit="percent", look_up_table=[entry])

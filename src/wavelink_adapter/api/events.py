@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Literal, TypeAlias, TypeVar, overload
 
+# EventHandler's recursive annotation resolves JsonValue in this module.
+from ..protocol import JsonValue as JsonValue  # noqa: PLC0414
 from ..protocol import WaveLinkEvent
 from ..protocol.models import (
     Channel,

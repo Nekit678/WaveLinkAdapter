@@ -69,13 +69,26 @@ class Subscriptions:
         self._focused_order = 0
         self._confirmed: dict[MeterKey, _MeterState] = {}
         self._next_order = 0
+        self._revision_three = False
+
+    def begin_session(self, *, revision_three: bool) -> None:
+        """Rebuild meter keys for the new session from confirmed settings only."""
+        self._revision_three = revision_three
+        confirmed: dict[MeterKey, _MeterState] = {}
+        for previous in self._confirmed.values():
+            if previous.value is None:
+                continue
+            key = _meter_key(previous.value, revision_three)
+            # A new revision can treat multiple sub-IDs as the same meter.
+            # Keep its first registration position and last confirmed payload.
+            state = confirmed.setdefault(key, _MeterState())
+            state.enable(previous.confirmed, previous.value)
+            state.registered = min(state.registered, previous.registered)
+        self._confirmed = confirmed
 
     @contextmanager
     def pending_change(
-        self,
-        params: SetPluginInfoParams | SubscriptionUpdate,
-        *,
-        revision_three: bool,
+        self, params: SetPluginInfoParams | SubscriptionUpdate
     ) -> Iterator[int]:
         """Retain a removal only while that same meter has outstanding requests."""
         self._next_order += 1
@@ -95,12 +108,12 @@ class Subscriptions:
         ):
             yield order
             return
-        key = _meter_key(meter, revision_three)
-        state = self._confirmed.setdefault(key, _MeterState())
+        key = _meter_key(meter, self._revision_three)
+        # A late reply must clean up only the session that submitted the call.
+        confirmed = self._confirmed
+        state = confirmed.setdefault(key, _MeterState())
         state.pending += 1
-        affected = (
-            () if meter.is_enabled else self._affected_meters(key, revision_three)
-        )
+        affected = () if meter.is_enabled else self._affected_meters(key)
         for _, item in affected:
             item.reenabled[order] = 0
         try:
@@ -110,22 +123,18 @@ class Subscriptions:
                 del item.reenabled[order]
             state.pending -= 1
             if not state.pending and state.value is None:
-                del self._confirmed[key]
+                del confirmed[key]
 
     def _affected_meters(
-        self, key: MeterKey, revision_three: bool
+        self, key: MeterKey
     ) -> tuple[tuple[MeterKey, _MeterState], ...]:
-        if revision_three or key[2] is not None:
+        if self._revision_three or key[2] is not None:
             return ((key, self._confirmed[key]),)
         # A legacy removal without a sub-ID covers all meters for this target.
         return tuple((k, v) for k, v in self._confirmed.items() if k[:2] == key[:2])
 
     def remember(
-        self,
-        params: SetPluginInfoParams | SubscriptionUpdate,
-        order: int,
-        *,
-        revision_three: bool,
+        self, params: SetPluginInfoParams | SubscriptionUpdate, order: int
     ) -> None:
         """Use submission order per setting, even when replies arrive in reverse."""
         if isinstance(params, SetPluginInfoParams):
@@ -142,11 +151,11 @@ class Subscriptions:
         meter = params.level_meter_changed
         if meter is None:
             return
-        key = _meter_key(meter, revision_three)
+        key = _meter_key(meter, self._revision_three)
         if meter.is_enabled:
             self._confirmed[key].enable(order, meter)
         else:
-            for saved, state in self._affected_meters(key, revision_three):
+            for saved, state in self._affected_meters(key):
                 state.disable(order)
                 if not state.pending and state.value is None:
                     del self._confirmed[saved]

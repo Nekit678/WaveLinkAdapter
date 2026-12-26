@@ -5,7 +5,7 @@ import unittest
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import FrozenInstanceError
-from typing import assert_type
+from typing import Any, assert_type, cast
 from unittest.mock import AsyncMock
 
 from wavelink_adapter.api import (
@@ -65,7 +65,7 @@ class APISessionStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(initial, self.api.session)
             self.assertIsNone(initial.connection_id)
             with self.assertRaises(FrozenInstanceError):
-                setattr(initial, "phase", "ready")
+                cast(Any, initial).phase = "ready"
             self.sessions.put_nowait(ConnectionFailed("offline"))
             failed = await self.expect(stream, "failed")
             self.assertEqual(failed.reason, "offline")

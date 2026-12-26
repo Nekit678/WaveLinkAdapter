@@ -8,9 +8,9 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Literal
 
-from ..messaging import RpcError
 from ..protocol import SetPluginInfoParams
 from ..protocol.models import LevelMeterType, SubscriptionUpdate
+from ..rpc_errors import RpcError
 
 _logger = logging.getLogger(__name__)
 

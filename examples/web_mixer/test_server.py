@@ -12,11 +12,102 @@ import websockets
 from websockets.asyncio.server import ServerConnection
 from websockets.typing import Origin
 
-from wavelink_adapter import WaveLinkAdapter
 from examples.web_mixer.server import WaveLinkWebSocketServer
+from wavelink_adapter import WaveLinkAdapter
 
 
 class OfflineServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_close_cancellation_joins_blocked_client_and_stops_adapter(
+        self,
+    ) -> None:
+        server = WaveLinkWebSocketServer(
+            WaveLinkAdapter(addresses=list), port=0, max_concurrent_requests=1
+        )
+        self.addAsyncCleanup(server.close)
+        await server.start()
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold(method: str, params: Any) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        async with (
+            asyncio.timeout(3),
+            websockets.connect(f"ws://127.0.0.1:{server.bound_port}") as socket,
+        ):
+            await socket.recv()
+            with patch.object(server.api, "call", hold):
+                for i in range(3):
+                    await socket.send(
+                        json.dumps({"jsonrpc": "2.0", "id": i, "method": "hold"})
+                    )
+                await started.wait()
+                closing = asyncio.create_task(server.close())
+                try:
+                    await cleaning.wait()
+                    for _ in range(2):
+                        closing.cancel()
+                        await asyncio.sleep(0)
+                finally:
+                    release.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+                self.assertIsNone(server.bound_port)
+                self.assertEqual(server.api.session.phase, "stopped")
+
+    async def test_client_request_limit_is_shared_across_batches_and_single_calls(
+        self,
+    ) -> None:
+        server = WaveLinkWebSocketServer(
+            WaveLinkAdapter(addresses=list), port=0, max_concurrent_requests=2
+        )
+        self.addAsyncCleanup(server.close)
+        await server.start()
+        active = peak = 0
+        full = asyncio.Event()
+        release = asyncio.Event()
+
+        async def echo(method: str, params: Any) -> Any:
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            if active == 2:
+                full.set()
+            try:
+                await release.wait()
+                await asyncio.sleep(0)
+                return params
+            finally:
+                active -= 1
+
+        batch = [
+            {"jsonrpc": "2.0", "id": i, "method": "echo", "params": [i]}
+            for i in range(6)
+        ]
+        async with (
+            asyncio.timeout(3),
+            websockets.connect(f"ws://127.0.0.1:{server.bound_port}") as socket,
+        ):
+            await socket.recv()
+            with patch.object(server.api, "call", echo):
+                await socket.send(json.dumps(batch))
+                await full.wait()
+                await socket.send('{"jsonrpc":"2.0","id":6,"method":"echo"}')
+                release.set()
+                replies = [json.loads(await socket.recv()) for _ in range(2)]
+                self.assertEqual(peak, 2)
+                grouped = next(reply for reply in replies if isinstance(reply, list))
+                self.assertEqual(
+                    [r["result"] for r in grouped], [[i] for i in range(6)]
+                )
+                self.assertIn({"jsonrpc": "2.0", "id": 6, "result": None}, replies)
+
     async def test_starts_before_wave_link_and_reports_unavailable_session(
         self,
     ) -> None:
@@ -295,11 +386,14 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
                 with exc:
                     return exc.code, exc.headers.get_content_type(), exc.read()
 
-        index, script, missing = await asyncio.gather(
+        index, missing = await asyncio.gather(
             asyncio.to_thread(fetch, "/"),
-            asyncio.to_thread(fetch, "/app.js"),
             asyncio.to_thread(fetch, "/missing.js"),
         )
+        with patch(
+            "mimetypes.guess_type", return_value=("application/javascript", None)
+        ):
+            script = await asyncio.to_thread(fetch, "/app.js")
 
         self.assertEqual(index[0:2], (200, "text/html"))
         self.assertIn(b"WAVELINK", index[2])

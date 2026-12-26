@@ -12,6 +12,7 @@ from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 from websockets.typing import Origin
 
+from .._tasks import finish_task
 from .messages import (
     Connected,
     ConnectionFailed,
@@ -37,14 +38,15 @@ def _reason(exc: Exception) -> str:
     return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
 
 
-async def _close(socket: ClientConnection) -> None:
-    # stop() may arrive during a rejected candidate's closing handshake.
-    closing = asyncio.create_task(socket.close())
+async def _close(socket: ClientConnection, timeout: float) -> None:
+    # WebSocket flow control can block the close frame before the library
+    # starts enforcing its handshake timeout.
     try:
-        await asyncio.shield(closing)
-    except asyncio.CancelledError:
-        await closing
-        raise
+        async with asyncio.timeout(timeout):
+            await socket.close()
+    except TimeoutError:
+        socket.transport.abort()
+        await socket.wait_closed()
 
 
 class _Session:
@@ -56,12 +58,23 @@ class _Session:
         connection_id: int,
         queues: _Queues,
         send_timeout: float,
+        close_timeout: float,
     ) -> None:
         self._socket = socket
         self._id = connection_id
         self._queues = queues
         self._send_timeout = send_timeout
+        self._close_timeout = close_timeout
+        self._closing: asyncio.Task[None] | None = None
         self._incoming_count = 0
+
+    async def close(self) -> None:
+        # A failed send and adapter shutdown share a single closing deadline.
+        if self._closing is None:
+            self._closing = asyncio.create_task(
+                _close(self._socket, self._close_timeout)
+            )
+        await finish_task(self._closing)
 
     async def _record(self, item: Incoming) -> None:
         await self._queues.incoming.put(item)
@@ -83,11 +96,13 @@ class _Session:
                         and message.request_id != _PROBE_ID
                     ):
                         await self._record(message)
-                    elif isinstance(message, Notification):
-                        if not self._queues.notifications.try_put(message):
-                            _logger.warning(
-                                "Dropping notification because the queue is full"
-                            )
+                    elif isinstance(
+                        message, Notification
+                    ) and not self._queues.notifications.try_put(message):
+                        _logger.warning(
+                            "Dropping notification %.128r because the queue is full",
+                            message.method,
+                        )
             except (OSError, WebSocketException) as exc:
                 reason = _reason(exc)
             finally:
@@ -114,7 +129,7 @@ class _Session:
                 # Record the failure before close can be interrupted. A full inbox
                 # must still allow the closing handshake to release the reader.
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(self._socket.close())
+                    group.create_task(self.close())
                     await self._record(SendFailed(self._id, request.request_id, reason))
                 return reason
         return None
@@ -157,6 +172,8 @@ class Transport:
         self._addresses = addresses
         self._probe_payload = encode(_PROBE_ID, probe.method, probe.params)
         self._validate = probe.validate
+        self._origin = Origin(probe.origin) if probe.origin is not None else None
+        self._max_size = probe.max_size
         self._auto_reconnect = auto_reconnect
         self._open_timeout = open_timeout
         self._close_timeout = close_timeout
@@ -194,14 +211,14 @@ class Transport:
         """Close the socket and ports. Keep unread data unless the owner is done."""
         self.request_stop()
         task = self._task
-        if task is not None:
-            await asyncio.wait([task])
+        try:
+            if task is not None:
+                await finish_task(task, allow_cancelled=True)
+        finally:
             # A cancelled task can retain the socket in its traceback.
             self._task = None
-        # A task cancelled before its first step doesn't run its finally block.
-        self._queues.close(discard_unread=discard_unread)
-        if task is not None and not task.cancelled():
-            task.result()
+            # A task cancelled before its first step doesn't run its finally block.
+            self._queues.close(discard_unread=discard_unread)
 
     async def _run(self) -> None:
         connection_id = 1
@@ -224,23 +241,29 @@ class Transport:
     async def _attempt(self, connection_id: int) -> Disconnected | ConnectionFailed:
         try:
             addresses = await asyncio.to_thread(self._addresses)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return ConnectionFailed(_reason(exc))
 
         errors: list[str] = []
         for address in addresses:
-            socket = None
+            session = None
             try:
                 socket = await websockets.connect(
                     address,
-                    origin=Origin("streamdeck://"),
-                    # getSounds includes all base64 artwork in a single message.
-                    max_size=8 * 1024 * 1024,
+                    origin=self._origin,
+                    max_size=self._max_size,
                     ping_interval=20,
                     ping_timeout=20,
                     open_timeout=self._open_timeout,
                     close_timeout=self._close_timeout,
                     proxy=None,
+                )
+                session = _Session(
+                    socket,
+                    connection_id,
+                    self._queues,
+                    self._send_timeout,
+                    self._close_timeout,
                 )
                 async with asyncio.timeout(self._probe_timeout):
                     result = await self._verify(socket, connection_id)
@@ -250,13 +273,10 @@ class Transport:
                 await self._queues.session_events.put(
                     Connected(connection_id, address, result)
                 )
-                session = _Session(
-                    socket, connection_id, self._queues, self._send_timeout
-                )
                 return await session.run()
             finally:
-                if socket is not None:
-                    await _close(socket)
+                if session is not None:
+                    await session.close()
 
         return ConnectionFailed("; ".join(errors) or "No candidate addresses")
 

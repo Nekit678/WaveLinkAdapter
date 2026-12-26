@@ -19,11 +19,26 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class Probe:
-    """The service-specific validator raises ValueError to reject a candidate."""
+    """Service handshake settings and a validator that raises ValueError on rejection."""
 
     method: str
     validate: Callable[[JsonValue], None]
     params: JsonValue = None
+    origin: str | None = field(default=None, kw_only=True)
+    max_size: int = field(default=1024 * 1024, kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.origin is not None and (
+            not isinstance(self.origin, str)
+            or not self.origin
+            or not self.origin.isascii()
+            or not self.origin.isprintable()
+        ):
+            raise ValueError(
+                "origin must be a non-empty printable ASCII string or None"
+            )
+        if type(self.max_size) is not int or self.max_size < 1:
+            raise ValueError("max_size must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,8 +171,15 @@ def decode(
         return None
 
     request_id = data["id"]
-    if type(request_id) is not int or request_id < 0 or "method" in data:
+    if type(request_id) is not int or request_id < 0:
         return None
+    if "method" in data:
+        # A server request can legitimately reuse the ID of an outbound call.
+        if "result" not in data and "error" not in data:
+            return None
+        return InvalidResponse(
+            connection_id, request_id, "Unexpected method in response"
+        )
     if data.get("jsonrpc") != "2.0":
         return InvalidResponse(connection_id, request_id, "Expected JSON-RPC 2.0")
     if ("result" in data) == ("error" in data):

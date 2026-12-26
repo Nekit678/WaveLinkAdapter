@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, Mapping, Self, TypeAlias
+from typing import Any, Literal, Self, TypeAlias
 from uuid import UUID
 
-from ..messaging import JsonValue as JsonValue
-from .codec import JsonModel as JsonModel
-from .codec import WaveLinkSchemaError as WaveLinkSchemaError
+# Explicit re-exports for consumers of this typed module.
+from ..messaging import JsonValue as JsonValue  # noqa: PLC0414
+from .codec import JsonModel as JsonModel  # noqa: PLC0414
+from .codec import WaveLinkSchemaError as WaveLinkSchemaError  # noqa: PLC0414
 
 
 @dataclass(slots=True)

@@ -53,4 +53,10 @@ def discover_addresses(host: str = "127.0.0.1") -> list[str]:
     return [f"ws://{host}:{port}" for port in dict.fromkeys(ports)]
 
 
-WAVE_LINK_PROBE = Probe(GET_APPLICATION_INFO, validate_application)
+WAVE_LINK_PROBE = Probe(
+    GET_APPLICATION_INFO,
+    validate_application,
+    origin="streamdeck://",
+    # getSounds includes all base64 artwork in a single message.
+    max_size=8 * 1024 * 1024,
+)

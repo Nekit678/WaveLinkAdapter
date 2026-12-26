@@ -124,6 +124,15 @@ class PausedSocket(FakeWaveLinkSocket):
         super().__init__()
         self.started = asyncio.Event()
         self.resume = asyncio.Event()
+        self.transport = Mock(spec=asyncio.Transport)
+        self.transport.abort.side_effect = self._abort
+
+    def _abort(self) -> None:
+        self.closed = True
+        self.incoming.put_nowait(None)
+
+    async def wait_closed(self) -> None:
+        assert self.closed
 
     async def send(self, raw: str) -> None:
         if json.loads(raw)["method"] == "blocked":
@@ -168,6 +177,16 @@ class DiscoveryTests(unittest.TestCase):
                     {"appID": "EWL", "interfaceRevision": revision}
                 )
         WAVE_LINK_PROBE.validate({"appID": "EWL", "interfaceRevision": "2"})
+
+    def test_probe_rejects_invalid_websocket_settings(self) -> None:
+        with self.assertRaisesRegex(ValueError, "origin"):
+            Probe("check", lambda _: None, origin="custom://\r\n")
+        for size in (0, -1, True):
+            with (
+                self.subTest(size=size),
+                self.assertRaisesRegex(ValueError, "max_size"),
+            ):
+                Probe("check", lambda _: None, max_size=size)
 
 
 class TransportTests(unittest.IsolatedAsyncioTestCase):
@@ -215,7 +234,10 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         async with websockets.serve(handler, "127.0.0.1", 0) as server:
             address = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             probe = Probe(
-                "check", lambda result: self.assertEqual(result, "ready"), [1]
+                "check",
+                lambda result: self.assertEqual(result, "ready"),
+                [1],
+                origin="custom://",
             )
             ports = self.start(
                 Transport(lambda: [address], probe, auto_reconnect=False)
@@ -237,7 +259,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             received,
             [
-                "streamdeck://",
+                "custom://",
                 {"jsonrpc": "2.0", "id": 0, "method": "check", "params": [1]},
                 {"jsonrpc": "2.0", "id": 1, "method": "one", "params": None},
                 {
@@ -265,6 +287,8 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         }
 
         async def handler(socket: ServerConnection) -> None:
+            assert socket.request is not None
+            self.assertEqual(socket.request.headers["Origin"], "streamdeck://")
             await socket.recv()
             await socket.send(
                 '{"jsonrpc":"2.0","id":0,"result":{"appID":"EWL","interfaceRevision":3}}'
@@ -330,6 +354,17 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TransportStopped):
             await receive(ports.session_events)
 
+    async def test_invalid_address_source_reports_failure_and_retries(self) -> None:
+        addresses = Mock(side_effect=[ValueError("invalid port"), [ADDRESS]])
+        transport = Transport(addresses, WAVE_LINK_PROBE, reconnect_initial_delay=0.01)
+        ports = self.start(transport, FakeWaveLinkSocket())
+        self.assertEqual(
+            await receive(ports.session_events),
+            ConnectionFailed("ValueError: invalid port"),
+        )
+        self.assertIsInstance(await receive(ports.session_events), Connected)
+        await transport.stop()
+
     async def test_full_notifications_do_not_delay_response_or_disconnect(self) -> None:
         socket = FakeWaveLinkSocket(ignored_methods={"getChannels", "setChannel"})
         ports = (await self.connected(socket)).ports
@@ -338,12 +373,16 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             while len(socket.sent) < 3:
                 await asyncio.sleep(0)
-        with self.assertLogs("wavelink_adapter.transport", "WARNING"):
+        with self.assertLogs("wavelink_adapter.transport", "WARNING") as logs:
             await socket.notify("levelMeterChanged", {"n": 1})
             await socket.notify("levelMeterChanged", {"n": 2})
+            await socket.notify("channelChanged", {"id": "queued-channel"})
             await socket.respond(1, {"channels": [{"id": "channel"}]})
             await socket.remote_close()
             event = await receive(ports.session_events)
+        self.assertIn("levelMeterChanged", logs.output[0])
+        self.assertIn("channelChanged", logs.output[1])
+        self.assertNotIn("queued-channel", logs.output[1])
         assert isinstance(event, Disconnected)
         self.assertEqual((event.connection_id, event.incoming_count), (1, 1))
         self.assertEqual(
@@ -405,6 +444,12 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         bodies: list[dict[str, JsonValue]] = [
             {"jsonrpc": "1.0", "result": 0},
             {"jsonrpc": "2.0", "result": None, "error": {}},
+            {"jsonrpc": "2.0", "method": "read", "result": None},
+            {
+                "jsonrpc": "2.0",
+                "method": "read",
+                "error": {"code": 1, "message": "bad"},
+            },
             {"jsonrpc": "2.0", "error": {"code": True, "message": "bad"}},
             {"jsonrpc": "2.0", "error": {"code": -32602}},
             {"jsonrpc": "2.0", "error": None},
@@ -593,6 +638,60 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             await receive(ports.session_events), Disconnected(1, "TimeoutError", 1)
         )
         self.assertTrue(socket.closed)
+
+    async def test_stop_aborts_when_closing_a_blocked_write_times_out(self) -> None:
+        socket = PausedSocket()
+        transport = Transport(lambda: [ADDRESS], WAVE_LINK_PROBE, close_timeout=0.02)
+        ports = self.start(transport, socket)
+        await receive(ports.session_events)
+        await ports.outgoing.put(Request(1, 1, "blocked"))
+        await asyncio.wait_for(socket.started.wait(), 2)
+        with pause_close(socket):
+            await asyncio.wait_for(transport.stop(), 2)
+        socket.transport.abort.assert_called_once_with()
+        self.assertTrue(socket.closed)
+
+    async def test_send_timeout_and_blocked_close_allow_reconnection(self) -> None:
+        socket = PausedSocket()
+        transport = Transport(
+            lambda: [ADDRESS],
+            WAVE_LINK_PROBE,
+            send_timeout=0.02,
+            close_timeout=0.02,
+            reconnect_initial_delay=0.01,
+        )
+        ports = self.start(transport, socket, FakeWaveLinkSocket())
+        await receive(ports.session_events)
+        with pause_close(socket):
+            await ports.outgoing.put(Request(1, 1, "blocked"))
+            self.assertEqual(
+                await receive(ports.incoming), SendFailed(1, 1, "TimeoutError")
+            )
+            self.assertEqual(
+                await receive(ports.session_events), Disconnected(1, "TimeoutError", 1)
+            )
+            socket.transport.abort.assert_called_once_with()
+            self.assertIsInstance(await receive(ports.session_events), Connected)
+
+    async def test_cancelling_stop_twice_joins_send_and_close_tasks(self) -> None:
+        before = asyncio.all_tasks()
+        socket = PausedSocket()
+        transport = Transport(lambda: [ADDRESS], WAVE_LINK_PROBE, close_timeout=0.1)
+        ports = self.start(transport, socket)
+        await receive(ports.session_events)
+        await ports.outgoing.put(Request(1, 1, "blocked"))
+        await asyncio.wait_for(socket.started.wait(), 2)
+        with pause_close(socket) as (closing, _):
+            stop = asyncio.create_task(transport.stop())
+            await asyncio.wait_for(closing.wait(), 2)
+            for _ in range(2):
+                stop.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(stop.done())
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(stop, 2)
+        socket.transport.abort.assert_called_once_with()
+        self.assertFalse(asyncio.all_tasks() - before)
 
     async def test_stop_during_probe_and_retry_sleep(self) -> None:
         socket = FakeWaveLinkSocket(ignored_methods={"getApplicationInfo"})

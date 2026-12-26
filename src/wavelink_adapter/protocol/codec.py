@@ -63,7 +63,7 @@ def _convert(
     mode: Literal["read", "construct", "write"],
 ) -> Any:
     """Follow a field's declared type through lists, models and scalar values."""
-    if hint == JsonValue:
+    if hint == JsonValue or hint is Any or hint is object:
         return _json(value, path)
     if get_origin(hint) is UnionType:
         options = get_args(hint)
@@ -84,10 +84,23 @@ def _convert(
             _convert(element, item, f"{path}[{i}]", mode)
             for i, item in enumerate(value)
         ]
+    if get_origin(hint) is dict:
+        if not isinstance(value, Mapping):
+            raise WaveLinkSchemaError(f"{path} requires an object")
+        key_type, item_type = get_args(hint)
+        converted = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise WaveLinkSchemaError(f"{path} requires string keys")
+            _convert(key_type, key, f"{path}.<key>", mode)
+            converted[key] = _convert(item_type, item, f"{path}.{key}", mode)
+        return converted
     if get_origin(hint) is Literal:
         if not isinstance(value, str) or value not in get_args(hint):
             raise WaveLinkSchemaError(f"{path} requires one of {get_args(hint)}")
         return value
+    if not isinstance(hint, type):
+        raise WaveLinkSchemaError(f"{path} has unsupported field type {hint}")
     if issubclass(hint, JsonModel):
         if mode == "read":
             if not isinstance(value, Mapping):

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import websockets
 from websockets.asyncio.server import ServerConnection
 
+from tests.test_transport import ADDRESS, PausedSocket
 from wavelink_adapter import WaveLinkAdapter
 from wavelink_adapter.api import RestorationResult, WaveLinkAPI
 from wavelink_adapter.messaging import (
@@ -25,7 +26,6 @@ from wavelink_adapter.messaging import (
     SendError,
     SessionEvent,
 )
-from tests.test_transport import ADDRESS, PausedSocket
 from wavelink_adapter.transport import (
     Incoming,
     InvalidResponse,
@@ -322,14 +322,18 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_admission_does_not_wait_for_a_reply(self) -> None:
         async with asyncio.timeout(2):
             await self.connect()
-            with patch.object(
-                self.outgoing, "put", side_effect=ConnectionError("inactive")
+            with (
+                patch.object(
+                    self.outgoing, "put", side_effect=ConnectionError("inactive")
+                ),
+                self.assertRaisesRegex(ConnectionError, "inactive"),
             ):
-                with self.assertRaisesRegex(ConnectionError, "inactive"):
-                    await self.messaging.call("old")
-            with patch.object(self.outgoing, "put", side_effect=TransportStopped):
-                with self.assertRaises(MessagingStopped):
-                    await self.messaging.call("closed")
+                await self.messaging.call("old")
+            with (
+                patch.object(self.outgoing, "put", side_effect=TransportStopped),
+                self.assertRaises(MessagingStopped),
+            ):
+                await self.messaging.call("closed")
 
     async def test_default_timeout_and_per_call_override(self) -> None:
         async with asyncio.timeout(2):
@@ -386,6 +390,20 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await reader
             self.assertEqual(await self.messaging.next_notification(), notification)
+
+    async def test_reader_cancellation_takes_precedence_over_messaging_stop(
+        self,
+    ) -> None:
+        async with asyncio.timeout(2):
+            await self.connect()
+            reader = asyncio.create_task(self.messaging.next_notification())
+            await asyncio.sleep(0)
+            stop = asyncio.create_task(self.messaging.stop())
+            await asyncio.sleep(0)
+            reader.cancel()
+            await stop
+            with self.assertRaises(asyncio.CancelledError):
+                await reader
 
     async def test_transport_stop_without_disconnect_drains_incoming(self) -> None:
         async with asyncio.timeout(2):

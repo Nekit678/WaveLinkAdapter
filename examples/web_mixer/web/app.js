@@ -688,12 +688,7 @@ async function setOutputValue(device, output, key, value) {
   renderOutputsPanel();
   const outputPatch = { id: output.id, [key]: value };
   try {
-    try {
-      await sendRpc("setOutputDevice", { outputDevice: { id: device.id, outputs: [outputPatch] } });
-    } catch (error) {
-      if (error.code !== -32602) throw error;
-      await sendRpc("setOutputDevice", { id: device.id, outputs: [outputPatch] });
-    }
+    await sendRpc("setOutputDevice", { outputDevice: { id: device.id, outputs: [outputPatch] } });
   } catch (error) {
     output[key] = previous;
     renderOutputsPanel();
@@ -707,12 +702,7 @@ async function setMainOutput(deviceId, outputId) {
   state.mainOutput = mainOutput;
   renderOutputs();
   try {
-    try {
-      await sendRpc("setOutputDevice", { mainOutput });
-    } catch (error) {
-      if (error.code !== -32602) throw error;
-      await sendRpc("setOutputDevice", mainOutput);
-    }
+    await sendRpc("setOutputDevice", { mainOutput });
   } catch (error) {
     state.mainOutput = previous;
     renderOutputs();

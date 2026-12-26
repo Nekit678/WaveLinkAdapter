@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, TypeAlias, TypeVar
+from typing import Final, Generic, TypeAlias, TypeVar
 
 from ..messaging import JsonValue
 from .models import (
@@ -90,23 +90,26 @@ def _object(value: JsonValue, path: str = "value") -> JsonObject:
     return value
 
 
-def _collection(
-    key: str, model: type[ModelT], check: Callable[[ModelT, str], None] | None = None
-) -> Callable[[JsonObject], list[ModelT]]:
-    def decode(data: JsonObject) -> list[ModelT]:
-        items = data.get(key)
+@dataclass(frozen=True, slots=True)
+class _Collection(Generic[ModelT]):
+    """Keep the wire key available when encoding even an empty result."""
+
+    key: str
+    model: type[ModelT]
+    check: Callable[[ModelT, str], None] | None = None
+
+    def __call__(self, data: JsonObject) -> list[ModelT]:
+        items = data.get(self.key)
         if not isinstance(items, list):
-            raise WaveLinkSchemaError(f"{key} must be a list")
+            raise WaveLinkSchemaError(f"{self.key} must be a list")
         result = []
         for index, item in enumerate(items):
-            path = f"{key}[{index}]"
-            entry = model.from_dict(_object(item, path), path=path)
-            if check is not None:
-                check(entry, f"{path}.")
+            path = f"{self.key}[{index}]"
+            entry = self.model.from_dict(_object(item, path), path=path)
+            if self.check is not None:
+                self.check(entry, f"{path}.")
             result.append(entry)
         return result
-
-    return decode
 
 
 def _output_key(data: JsonObject) -> str | None:
@@ -137,8 +140,8 @@ def _match_fields(
     if key in params:
         requested = _object(params[key], key)
         received = _object(result.get(key), key)
-        for field in fields:
-            _match(requested.get(field), received.get(field), f"{key}.{field}")
+        for name in fields:
+            _match(requested.get(name), received.get(name), f"{key}.{name}")
 
 
 def _check_items(params: JsonObject, result: JsonObject, key: str) -> None:
@@ -302,12 +305,12 @@ def _check_sound(sound: Sound, path: str) -> None:
         raise WaveLinkSchemaError(f"{path}isPlaying must be a boolean")
 
 
-_channels = _collection("channels", Channel)
-_mixes = _collection("mixes", Mix)
-_input_devices = _collection("inputDevices", InputDevice)
-_remote_mixers = _collection("remoteMixers", RemoteMixer)
-_sounds = _collection("sounds", Sound, _check_sound)
-_sound_categories = _collection("categories", SoundCategory)
+_channels = _Collection("channels", Channel)
+_mixes = _Collection("mixes", Mix)
+_input_devices = _Collection("inputDevices", InputDevice)
+_remote_mixers = _Collection("remoteMixers", RemoteMixer)
+_sounds = _Collection("sounds", Sound, _check_sound)
+_sound_categories = _Collection("categories", SoundCategory)
 
 METHOD_REGISTRY: Mapping[str, MethodContract] = MappingProxyType(
     {
@@ -369,6 +372,36 @@ NOTIFICATION_REGISTRY: Mapping[str, NotificationDecoder] = MappingProxyType(
         "createProfileRequested": CreateProfileRequested.from_dict,
     }
 )
+
+
+def decode_params(method: str, params: JsonValue) -> JsonModel | JsonValue:
+    """Convert JSON-RPC parameters to the input accepted by WaveLinkAPI.call()."""
+    contract = METHOD_REGISTRY.get(method)
+    if contract is None:
+        return params
+    if not contract.parameter_types:
+        if params not in (None, {}, []):
+            raise WaveLinkSchemaError(f"{method} doesn't accept params")
+        return None
+    data = _object(params, method)
+    if method == "setOutputDevice":
+        return _output_update(data)
+    return contract.parameter_types[0].from_dict(data)
+
+
+def encode_result(method: str, result: MethodResult | JsonValue) -> JsonValue:
+    """Restore the JSON-RPC result shape of a successful WaveLinkAPI.call()."""
+    if isinstance(result, JsonModel):
+        return result.to_dict()
+    if isinstance(result, list):
+        items: list[JsonValue] = [
+            item.to_dict() if isinstance(item, JsonModel) else item for item in result
+        ]
+        contract = METHOD_REGISTRY.get(method)
+        if contract is not None and isinstance(contract._decode, _Collection):
+            return {contract._decode.key: items}
+        return items
+    return result
 
 
 def decode_notification(method: str, params: JsonValue) -> WaveLinkEvent | None:

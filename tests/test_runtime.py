@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from contextlib import aclosing
-from typing import assert_type
+from typing import Any, assert_type, cast
 from unittest.mock import AsyncMock, call
 
 from wavelink_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
@@ -55,8 +55,9 @@ from wavelink_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, State
 from wavelink_adapter.transport import Incoming, Request, Response, TransportPorts
 
 
-def connected(connection_id: int) -> Connected:
-    return Connected(connection_id, "local", {"appID": "EWL", "interfaceRevision": 1})
+def connected(connection_id: int, revision: int = 1) -> Connected:
+    probe: JsonValue = {"appID": "EWL", "interfaceRevision": revision}
+    return Connected(connection_id, "local", probe)
 
 
 def focused(enabled: bool = True) -> SubscriptionUpdate:
@@ -80,10 +81,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.port: RuntimePort = self.runtime.port
         self.addAsyncCleanup(self.runtime.stop)
 
-    async def connect(self) -> None:
+    async def connect(self, connection_id: int = 1, revision: int = 1) -> None:
         self.runtime.start()
-        self.sessions.put_nowait(connected(1))
-        self.assertEqual(await self.port.wait_until_ready(timeout=1), 1)
+        if self.port.connection_id is not None:
+            self.sessions.put_nowait(Disconnected(self.port.connection_id, "lost", 0))
+        self.sessions.put_nowait(connected(connection_id, revision))
+        async with asyncio.timeout(1):
+            while self.port.connection_id != connection_id:
+                await asyncio.sleep(0)
+            self.assertEqual(await self.port.wait_until_ready(), connection_id)
 
     async def notify(
         self, method: str, params: JsonValue, connection_id: int = 1
@@ -121,7 +127,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         with self.assertRaises(AttributeError):
-            setattr(port, "call", AsyncMock())
+            cast(Any, port).call = AsyncMock()
         with self.assertRaises(ConnectionError):
             await port.call("getChannels")
         with self.assertRaises(ConnectionError):
@@ -713,10 +719,90 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "setSubscription", per_mix.to_dict(), timeout=None, expected_connection_id=2
         )
 
+    async def test_disabled_meter_stays_disabled_after_revision_change(self) -> None:
+        await self.connect(revision=2)
+        self.messaging.call.side_effect = lambda method, params, **kwargs: params
+        enable = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription("mix", "main", True, "stream")
+        )
+        disable = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription("mix", "main", False, "stream")
+        )
+        for connection_id, revision in ((2, 3), (4, 2)):
+            with self.subTest(revision=revision):
+                await self.port.call("setSubscription", enable)
+                self.messaging.call.reset_mock()
+                await self.connect(connection_id, revision)
+                self.messaging.call.assert_awaited_once_with(
+                    "setSubscription",
+                    enable.to_dict(),
+                    timeout=None,
+                    expected_connection_id=connection_id,
+                )
+                await self.port.call("setSubscription", disable)
+                self.messaging.call.reset_mock()
+                await self.connect(connection_id + 1, revision)
+                self.messaging.call.assert_not_awaited()
+
+    async def test_revision_change_merges_equivalent_meters_in_registration_order(
+        self,
+    ) -> None:
+        await self.connect(revision=2)
+        self.messaging.call.side_effect = lambda method, params, **kwargs: params
+        blank = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription("channel", "mic", True, "")
+        )
+        master = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription("channel", "mic", True)
+        )
+        for update in (blank, meter("a"), master):
+            await self.port.call("setSubscription", update)
+        self.messaging.call.reset_mock()
+        await self.connect(2, 3)
+        self.assertEqual(
+            [request.args[1] for request in self.messaging.call.await_args_list],
+            [master.to_dict(), meter("a").to_dict()],
+        )
+
+    async def test_late_meter_cleanup_cannot_remove_new_session_registration(
+        self,
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def late_reply(
+            method: str, params: JsonValue, **kwargs: object
+        ) -> JsonValue:
+            started.set()
+            await release.wait()
+            return params
+
+        await self.connect(revision=2)
+        self.messaging.call.side_effect = late_reply
+        async with asyncio.timeout(2):
+            stale = asyncio.create_task(
+                self.port.call("setSubscription", meter("a", False))
+            )
+            await started.wait()
+            self.messaging.call.side_effect = lambda method, params, **kwargs: params
+            await self.connect(2, 3)
+            self.assertEqual(self.port.session.restoration, ())
+            await self.port.call("setSubscription", meter("a"))
+            release.set()
+            await stale
+            self.messaging.call.reset_mock()
+            await self.connect(3, 3)
+            self.messaging.call.assert_awaited_once_with(
+                "setSubscription",
+                meter("a").to_dict(),
+                timeout=None,
+                expected_connection_id=3,
+            )
+
     async def test_invalid_meter_key_reaches_protocol_validation(self) -> None:
         await self.connect()
         update = meter("a")
-        setattr(update.level_meter_changed, "id", [])
+        cast(Any, update.level_meter_changed).id = []
         with self.assertRaisesRegex(ContractError, "levelMeterChanged.id"):
             await self.port.call("setSubscription", update)
         self.messaging.call.assert_not_awaited()
