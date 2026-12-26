@@ -22,8 +22,14 @@ class WaveLinkAdapter:
 
     Construction does no I/O. Transport calls addresses on each connection
     attempt and verifies candidates with the Wave Link application probe.
+    The verified interface revision determines the command format for the
+    lifetime of that connection, including after get_application_info().
     rpc_timeout applies to Messaging calls, including session restoration.
     The other settings configure Transport.
+
+    Calls capture their parameters before yielding. Pending sends keep their
+    order under backpressure. Cancelling a queued call prevents its send.
+    Once sending starts, cancellation cannot undo the command on the server.
 
     Nested contexts share the API. The last context to exit stops the adapter.
     Explicit stop() ends the session even if a context is still open.
@@ -109,7 +115,7 @@ class WaveLinkAdapter:
             try:
                 await self._messaging.stop()
             finally:
-                await self._transport.stop()
+                await self._transport.stop(discard_unread=True)
 
     async def __aenter__(self) -> WaveLinkAPI:
         api = await self.start()

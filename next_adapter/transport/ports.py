@@ -63,6 +63,10 @@ class _Queue(Generic[T]):
         self._closed = True
         self._changed.set()
 
+    def clear(self) -> None:
+        self._items.clear()
+        self._changed.set()
+
     async def _wait(self) -> None:
         # No await between testing the queue and registering for the next change.
         if self._closed:
@@ -122,7 +126,10 @@ class _QueuedRequest:
 
 
 class _Outbox(_Queue[_QueuedRequest]):
-    connection_id: int | None = None
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.connection_id: int | None = None
+        self._admission = asyncio.Lock()
 
     def close(self) -> None:
         self.disconnect()
@@ -130,19 +137,25 @@ class _Outbox(_Queue[_QueuedRequest]):
 
     def disconnect(self) -> None:
         self.connection_id = None
-        self._items.clear()
-        self._changed.set()
+        self.clear()
+
+    def _check_request(self, request: Request) -> bool:
+        if self._closed:
+            raise TransportStopped
+        if self.connection_id != request.connection_id:
+            raise ConnectionError("Request belongs to an inactive connection")
+        if request.expired():
+            raise TimeoutError("Request expired before enqueue")
+        return not request.cancelled.is_set()
 
     async def submit(self, request: Request) -> None:
-        async with asyncio.timeout_at(request.deadline):
+        if not self._check_request(request):
+            return
+        # Only the oldest producer waits for space. A new submit must not
+        # overtake that producer between its wakeup and its next loop turn.
+        async with asyncio.timeout_at(request.deadline), self._admission:
             while True:
-                if self._closed:
-                    raise TransportStopped
-                if self.connection_id != request.connection_id:
-                    raise ConnectionError("Request belongs to an inactive connection")
-                if request.expired():
-                    raise TimeoutError("Request expired before enqueue")
-                if request.cancelled.is_set():
+                if not self._check_request(request):
                     return
                 if len(self._items) < self._size:
                     break
@@ -181,8 +194,12 @@ class _Queues:
             session_events=_Reader(self.session_events.get),
         )
 
-    def close(self) -> None:
+    def close(self, *, discard_unread: bool = False) -> None:
         self.outgoing.close()
         self.incoming.close()
         self.notifications.close()
         self.session_events.close()
+        if discard_unread:
+            self.incoming.clear()
+            self.notifications.clear()
+            self.session_events.clear()

@@ -189,21 +189,25 @@ class Runtime:
             call.cancel()
         if self._calls:
             await asyncio.wait(self._calls)
-        if self._task is not None and not in_handler:
-            await asyncio.wait([self._task])
-            if not self._task.cancelled():
-                self._task.result()
+        task = self._task
+        if task is not None and not in_handler:
+            await asyncio.wait([task])
+            self._task = None
+            if not task.cancelled():
+                task.result()
 
     def _finish(self) -> None:
         if self._stopped:
             return
         self._stopped = True
         self._reset_session(SessionStatus("stopped"))
+        self._subscriptions = Subscriptions()
         self._early_notification = None
         self._events.close()
         self._changed.set()
         if self._reader is not None and self._reader is not asyncio.current_task():
             self._reader.cancel()
+        self._reader = None
 
     def _reset_session(self, status: SessionStatus) -> None:
         self._sessions.publish(status)
@@ -269,7 +273,11 @@ class Runtime:
             try:
                 self._state = State(application_info_from_probe(connection))
             except ContractError as exc:
-                _logger.warning("Ignoring invalid probe metadata: %s", exc)
+                _logger.warning("Invalid probe metadata: %s", exc)
+                self._reset_session(
+                    SessionStatus("disconnected", connection_id, str(exc))
+                )
+                return
 
         results = []
         for method, params in self._subscriptions.restoration():
@@ -326,11 +334,15 @@ class Runtime:
                     f"active connection is {connection_id}"
                 )
 
+        # Validation, encoding and subscription recovery must see the same data
+        # even if the caller mutates a nested value after create_task yields.
+        if isinstance(params, (JsonModel, dict, list)):
+            try:
+                params = deepcopy(params)
+            except (TypeError, RecursionError) as exc:
+                raise ContractError(method, "params", str(exc)) from exc
         if self._state.revision_three:
             params = prepare_revision_three_call(method, params)
-        # Save exactly what was sent, even if the caller mutates it during the RPC.
-        if isinstance(params, (SetPluginInfoParams, SubscriptionUpdate)):
-            params = deepcopy(params)
         call = asyncio.create_task(
             self._execute(connection_id, method, params, timeout, response_info)
         )
@@ -381,7 +393,9 @@ class Runtime:
         # Commit before yielding to the caller. A Disconnected following this
         # response can already be waiting for the session reader.
         if isinstance(params, (SetPluginInfoParams, SubscriptionUpdate)):
-            with self._subscriptions.pending_change() as order:
+            with self._subscriptions.pending_change(
+                params, revision_three=self._state.revision_three
+            ) as order:
                 result = await call
                 if connection_id == self._connection_id:
                     self._subscriptions.remember(

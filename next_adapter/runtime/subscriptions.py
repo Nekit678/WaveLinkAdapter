@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass, field
 
 from ..protocol import SetPluginInfoParams
 from ..protocol.models import (
@@ -16,28 +17,108 @@ from ..protocol.models import (
 MeterKey = tuple[str, str, str | None]
 
 
+def _meter_key(meter: LevelMeterSubscription, revision_three: bool) -> MeterKey:
+    sub_id = meter.sub_id
+    if revision_three and (
+        meter.type == "mix" or (meter.type == "channel" and not (sub_id or "").strip())
+    ):
+        sub_id = None
+    return (meter.type, meter.id, sub_id)
+
+
+@dataclass(slots=True)
+class _MeterState:
+    pending: int = 0
+    confirmed: int = 0
+    disabled: int = 0
+    registered: int = 0
+    value: LevelMeterSubscription | None = None
+    # Each pending removal can start a new registration interval. Keep only
+    # the earliest successful enable after it, even for repeated enables.
+    reenabled: dict[int, int] = field(default_factory=dict)
+
+    def enable(self, order: int, meter: LevelMeterSubscription) -> None:
+        if order <= self.disabled:
+            return
+        if self.value is None or order < self.registered:
+            self.registered = order
+        for removal, first in self.reenabled.items():
+            if removal < order and (not first or order < first):
+                self.reenabled[removal] = order
+        if order > self.confirmed:
+            self.confirmed = order
+            self.value = meter
+
+    def disable(self, order: int) -> None:
+        if order <= self.disabled:
+            return
+        self.disabled = order
+        if self.confirmed < order:
+            self.value = None
+        elif self.registered < order:
+            self.registered = self.reenabled[order]
+
+
 class Subscriptions:
     """Remember successful requests independently of local event listeners."""
 
     def __init__(self) -> None:
         self._plugin: SetPluginInfoParams | None = None
         self._focused: FocusedAppSubscription | None = None
-        self._meters: dict[MeterKey, LevelMeterSubscription] = {}
-        self._pending = 0
+        self._plugin_order = 0
+        self._focused_order = 0
+        self._confirmed: dict[MeterKey, _MeterState] = {}
         self._next_order = 0
-        self._confirmed: dict[str | MeterKey | tuple[str, str], int] = {}
 
     @contextmanager
-    def pending_change(self) -> Iterator[int]:
-        """Only overlapping calls need history, including confirmed removals."""
-        self._pending += 1
+    def pending_change(
+        self,
+        params: SetPluginInfoParams | SubscriptionUpdate,
+        *,
+        revision_three: bool,
+    ) -> Iterator[int]:
+        """Retain a removal only while that same meter has outstanding requests."""
         self._next_order += 1
+        order = self._next_order
+        meter = (
+            params.level_meter_changed
+            if isinstance(params, SubscriptionUpdate)
+            else None
+        )
+        # Protocol validates mutable inputs after this context opens. Leave
+        # malformed keys to it rather than hashing unvalidated containers.
+        if (
+            not isinstance(meter, LevelMeterSubscription)
+            or not isinstance(meter.type, str)
+            or not isinstance(meter.id, str)
+            or not isinstance(meter.sub_id, (str, type(None)))
+        ):
+            yield order
+            return
+        key = _meter_key(meter, revision_three)
+        state = self._confirmed.setdefault(key, _MeterState())
+        state.pending += 1
+        affected = (
+            () if meter.is_enabled else self._affected_meters(key, revision_three)
+        )
+        for _, item in affected:
+            item.reenabled[order] = 0
         try:
-            yield self._next_order
+            yield order
         finally:
-            self._pending -= 1
-            if not self._pending:
-                self._confirmed.clear()
+            for _, item in affected:
+                del item.reenabled[order]
+            state.pending -= 1
+            if not state.pending and state.value is None:
+                del self._confirmed[key]
+
+    def _affected_meters(
+        self, key: MeterKey, revision_three: bool
+    ) -> tuple[tuple[MeterKey, _MeterState], ...]:
+        if revision_three or key[2] is not None:
+            return ((key, self._confirmed[key]),)
+        # A legacy removal without a sub-ID covers all meters for this target.
+        return tuple((k, v) for k, v in self._confirmed.items() if k[:2] == key[:2])
 
     def remember(
         self,
@@ -48,41 +129,27 @@ class Subscriptions:
     ) -> None:
         """Use submission order per setting, even when replies arrive in reverse."""
         if isinstance(params, SetPluginInfoParams):
-            if order > self._confirmed.get("plugin", 0):
-                self._confirmed["plugin"] = order
+            if order > self._plugin_order:
+                self._plugin_order = order
                 self._plugin = params
             return
 
         focused = params.focused_app_changed
-        if focused is not None and order > self._confirmed.get("focused", 0):
-            self._confirmed["focused"] = order
+        if focused is not None and order > self._focused_order:
+            self._focused_order = order
             self._focused = focused if focused.is_enabled else None
 
         meter = params.level_meter_changed
         if meter is None:
             return
-        sub_id = meter.sub_id
-        if revision_three and (
-            meter.type == "mix"
-            or (meter.type == "channel" and not (sub_id or "").strip())
-        ):
-            sub_id = None
-        key = (meter.type, meter.id, sub_id)
-        target = (meter.type, meter.id)
-        if order <= self._confirmed.get(target, 0):
-            return
-        if not revision_three and not meter.is_enabled and meter.sub_id is None:
-            # A whole-target removal must preserve later named subscriptions.
-            self._confirmed[target] = order
-            for saved in tuple(self._meters):
-                if saved[:2] == target and self._confirmed.get(saved, 0) < order:
-                    del self._meters[saved]
-        elif order > self._confirmed.get(key, 0):
-            self._confirmed[key] = order
-            if meter.is_enabled:
-                self._meters[key] = meter
-            else:
-                self._meters.pop(key, None)
+        key = _meter_key(meter, revision_three)
+        if meter.is_enabled:
+            self._confirmed[key].enable(order, meter)
+        else:
+            for saved, state in self._affected_meters(key, revision_three):
+                state.disable(order)
+                if not state.pending and state.value is None:
+                    del self._confirmed[saved]
 
     def restoration(
         self,
@@ -95,8 +162,10 @@ class Subscriptions:
                 "setSubscription",
                 SubscriptionUpdate(focused_app_changed=deepcopy(self._focused)),
             )
-        for meter in tuple(self._meters.values()):
+        for state in sorted(self._confirmed.values(), key=lambda s: s.registered):
+            if state.value is None:
+                continue
             yield (
                 "setSubscription",
-                SubscriptionUpdate(level_meter_changed=deepcopy(meter)),
+                SubscriptionUpdate(level_meter_changed=deepcopy(state.value)),
             )

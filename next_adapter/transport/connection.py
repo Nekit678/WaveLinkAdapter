@@ -68,6 +68,9 @@ class _Session:
         self._incoming_count += 1
 
     async def run(self) -> Disconnected:
+        # All queued notifications predate this verified connection. They must
+        # not displace its first events while Runtime restores subscriptions.
+        self._queues.notifications.clear()
         self._queues.outgoing.connection_id = self._id
         reason = "WebSocket closed by peer"
         async with asyncio.TaskGroup() as group:
@@ -187,15 +190,18 @@ class Transport:
             if self._task is not None:
                 self._task.cancel()
 
-    async def stop(self) -> None:
-        """Stop retries, close the socket and wake blocked queue users."""
+    async def stop(self, *, discard_unread: bool = False) -> None:
+        """Close the socket and ports. Keep unread data unless the owner is done."""
         self.request_stop()
-        if self._task is not None:
-            await asyncio.wait([self._task])
-            if not self._task.cancelled():
-                self._task.result()
+        task = self._task
+        if task is not None:
+            await asyncio.wait([task])
+            # A cancelled task can retain the socket in its traceback.
+            self._task = None
         # A task cancelled before its first step doesn't run its finally block.
-        self._queues.close()
+        self._queues.close(discard_unread=discard_unread)
+        if task is not None and not task.cancelled():
+            task.result()
 
     async def _run(self) -> None:
         connection_id = 1

@@ -13,6 +13,8 @@ from next_adapter.api import (
     JsonValue,
     LevelMeterSubscription,
     MixUpdate,
+    OutputDeviceUpdate,
+    OutputUpdate,
     PluginInfoResult,
     RemoteMixer,
     SoundCategory,
@@ -55,6 +57,27 @@ class APIOperationTests(unittest.IsolatedAsyncioTestCase):
 
     def requests(self) -> list[tuple[str, JsonValue]]:
         return [call.args for call in self.rpc.await_args_list]
+
+    async def test_operations_capture_mutable_params_before_yielding(self) -> None:
+        loop = asyncio.get_running_loop()
+        output = OutputDeviceUpdate("dev", [OutputUpdate("phones", is_muted=True)])
+        mix = MixUpdate("monitor", level=0.4)
+        ids: list[JsonValue] = ["app"]
+        expected = [
+            ("setOutputDevice", {"outputDevice": output.to_dict()}),
+            ("setMix", mix.to_dict()),
+            ("custom", {"ids": ["app"]}),
+        ]
+        self.rpc.side_effect = [payload for _, payload in expected]
+
+        # Mutate immediately after the caller first yields to the event loop.
+        loop.call_soon(setattr, output, "outputs", None)
+        await self.api.set_output_device(output)
+        loop.call_soon(setattr, mix, "id", "stream")
+        await self.api.set_mix(mix)
+        loop.call_soon(ids.clear)
+        await self.api.call("custom", {"ids": ids})
+        self.assertEqual(self.requests(), expected)
 
     async def test_shortcuts_return_the_confirmed_values(self) -> None:
         self.rpc.side_effect = [{}, {"id": "music"}, {"id": "music", "level": 0.9}]

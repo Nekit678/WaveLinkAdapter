@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 
 from next_adapter.protocol.models import (
     ApplicationInfo,
@@ -15,6 +16,7 @@ from next_adapter.protocol.models import (
     LevelValue,
     Output,
     SetOutputDeviceParams,
+    Sound,
     SubscriptionUpdate,
     WaveLinkSchemaError,
 )
@@ -68,6 +70,30 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(event.channel.mixes, [ChannelMix(id="main")])
         self.assertEqual(event.to_dict(), data)
 
+    def test_mix_aliases_must_agree_on_the_target(self) -> None:
+        for model in (ChannelMix, ChannelMixUpdate):
+            with self.subTest(model=model):
+                target = model(id="one", mix_id="one")
+                self.assertEqual(target.identifier, "one")
+                target.mix_id = "two"
+                with self.assertRaisesRegex(WaveLinkSchemaError, "mixId"):
+                    target.to_dict()
+
+    def test_sound_category_reset_survives_comparison_and_replace(self) -> None:
+        cleared = Sound.from_dict({"id": "bell", "categoryId": None})
+        omitted = Sound.from_dict({"id": "bell"})
+        self.assertNotEqual(cleared, omitted)
+        self.assertEqual(
+            replace(cleared, progress=0.2).to_dict(),
+            {"id": "bell", "categoryId": None, "progress": 0.2},
+        )
+        self.assertEqual(replace(omitted).to_dict(), {"id": "bell"})
+        self.assertEqual(
+            replace(cleared, category_id="fx"), Sound("bell", category_id="fx")
+        )
+        cleared.category_id = "fx"
+        self.assertEqual(cleared, Sound("bell", category_id="fx"))
+
     def test_unknown_fields_are_detached_and_checked_recursively(self) -> None:
         values = [1]
         item = Channel.from_dict({"id": "mic", "future": {"values": values}})
@@ -79,6 +105,15 @@ class ModelTests(unittest.TestCase):
         item.extra["future"] = [float("nan")]
         with self.assertRaisesRegex(WaveLinkSchemaError, r"future\[0\]"):
             item.to_dict()
+
+    def test_extension_depth_counts_both_lists_and_objects(self) -> None:
+        value: JsonValue = "leaf"
+        for _ in range(32):
+            value = {"items": [value]}
+        channel = Channel("mic", extra={"future": value})
+        self.assertEqual(channel.to_dict()["future"], value)
+        with self.assertRaisesRegex(WaveLinkSchemaError, "nesting limit"):
+            Channel("mic", extra={"future": [value]})
 
     def test_nested_updates_revalidate_mutations_and_reject_shadow_fields(self) -> None:
         target = ChannelMixUpdate("main", level=0.2)

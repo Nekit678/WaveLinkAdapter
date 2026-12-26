@@ -132,6 +132,21 @@ class SendError(RequestError):
     """The transport could not encode or send the request."""
 
 
+class _Reply(asyncio.Future[Incoming]):
+    """Mark the request synchronously when Task.cancel() cancels its waiter."""
+
+    def __init__(self, request_cancelled: asyncio.Event) -> None:
+        super().__init__()
+        self._request_cancelled = request_cancelled
+
+    def cancel(self, msg: object = None) -> bool:
+        # A writer already scheduled to run can beat the caller's finally block.
+        if not super().cancel(msg):
+            return False
+        self._request_cancelled.set()
+        return True
+
+
 @dataclass(slots=True)
 class _Pending:
     request: Request
@@ -192,16 +207,22 @@ class Messaging:
 
     async def stop(self) -> None:
         """Interrupt pending calls and readers without stopping the transport."""
+        task = self._task
         if not self._stopped:
             self._finish()
-            if self._task is not None:
-                self._task.cancel()
+            if task is not None:
+                task.cancel()
         if self._notification is not None:
             await asyncio.gather(self._notification, return_exceptions=True)
-        if self._task is not None:
-            await asyncio.wait([self._task])
-            if not self._task.cancelled():
-                self._task.result()
+            self._notification = None
+        if task is not None:
+            await asyncio.wait([task])
+            self._task = None
+            self._counts.clear()
+            while not self._events.empty():
+                self._events.get_nowait()
+            if not task.cancelled():
+                task.result()
 
     async def call(
         self,
@@ -247,7 +268,7 @@ class Messaging:
         request = Request(self._connection_id, self._next_id, method, params, deadline)
         self._next_id += 1
         key = (request.connection_id, request.request_id)
-        pending = _Pending(request, loop.create_future())
+        pending = _Pending(request, _Reply(request.cancelled))
         self._pending[key] = pending
         submit = asyncio.create_task(pending.submit(self._ports.outgoing))
         try:
@@ -293,7 +314,7 @@ class Messaging:
     async def next_notification(self) -> Notification:
         """Read on demand, leaving notification buffering and overflow to Transport."""
         async with self._notification_lock:
-            if self._stopped and not self._transport_closed:
+            if self._stopped and (not self._transport_closed or self._task is None):
                 raise MessagingStopped
             if self._task is None:
                 raise ConnectionError("Messaging has not started")
@@ -303,10 +324,11 @@ class Messaging:
                 self._notification = asyncio.create_task(
                     self._ports.notifications.get()
                 )
+            read = self._notification
             try:
-                notification = await asyncio.shield(self._notification)
+                notification = await asyncio.shield(read)
             except asyncio.CancelledError:
-                if self._notification.cancelled():
+                if read.cancelled():
                     raise MessagingStopped from None
                 raise
             except TransportStopped as exc:

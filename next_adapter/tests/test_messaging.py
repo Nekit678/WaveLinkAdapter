@@ -4,11 +4,13 @@ import asyncio
 import json
 import unittest
 from typing import TypeVar
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import websockets
 from websockets.asyncio.server import ServerConnection
 
+from next_adapter import WaveLinkAdapter
+from next_adapter.api import RestorationResult, WaveLinkAPI
 from next_adapter.messaging import (
     Connected,
     ConnectionFailed,
@@ -23,6 +25,7 @@ from next_adapter.messaging import (
     SendError,
     SessionEvent,
 )
+from next_adapter.tests.test_transport import ADDRESS, PausedSocket
 from next_adapter.transport import (
     Incoming,
     InvalidResponse,
@@ -34,6 +37,7 @@ from next_adapter.transport import (
     TransportPorts,
     TransportStopped,
 )
+from next_adapter.wave_link import WAVE_LINK_PROBE
 
 T = TypeVar("T")
 
@@ -443,6 +447,109 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MessagingTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def checkpoint(self, api: WaveLinkAPI, socket: PausedSocket) -> None:
+        # Let the calls reach the outbox while the socket writer is paused.
+        reached = asyncio.Event()
+        api.on("checkpoint", lambda _: reached.set())
+        await socket.notify("checkpoint", None)
+        await reached.wait()
+
+    async def test_cancel_queued_command_in_both_writer_wakeup_orders(self) -> None:
+        for cancel_first in (True, False):
+            socket = PausedSocket()
+            with (
+                self.subTest(cancel_first=cancel_first),
+                patch("websockets.connect", AsyncMock(return_value=socket)),
+            ):
+                async with (
+                    asyncio.timeout(2),
+                    WaveLinkAdapter(addresses=lambda: [ADDRESS], queue_size=1) as api,
+                ):
+                    await api.wait_until_ready()
+                    blocked = asyncio.create_task(api.call("blocked"))
+                    await socket.started.wait()
+                    mute = asyncio.create_task(api.set_channel_mute("mic", True))
+                    await self.checkpoint(api, socket)
+                    if cancel_first:
+                        mute.cancel()
+                        socket.resume.set()
+                    else:
+                        socket.resume.set()
+                        mute.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await mute
+                    await blocked
+                    self.assertEqual([msg["id"] for msg in socket.sent], [0, 1])
+
+    async def test_full_outbox_keeps_subscription_order_across_reconnect(self) -> None:
+        class SubscriptionSocket(PausedSocket):
+            async def send(self, raw: str) -> None:
+                request = json.loads(raw)
+                if request["method"] == "setSubscription":
+                    self.sent.append(request)
+                    await self.respond(request["id"], request["params"])
+                else:
+                    await super().send(raw)
+
+        first, second = SubscriptionSocket(), SubscriptionSocket()
+        adapter = WaveLinkAdapter(
+            addresses=lambda: [ADDRESS], queue_size=1, reconnect_initial_delay=0.01
+        )
+        with patch("websockets.connect", AsyncMock(side_effect=[first, second])):
+            async with asyncio.timeout(2), adapter as api:
+                await api.wait_until_ready()
+                blocked = asyncio.create_task(api.call("blocked"))
+                await first.started.wait()
+                queued = asyncio.create_task(api.call("queued"))
+                disable = asyncio.create_task(api.subscribe_focused_app(False))
+                await self.checkpoint(api, first)
+                # The last submit and the older waiter compete for the freed slot.
+                enable = asyncio.create_task(api.subscribe_focused_app())
+                await asyncio.sleep(0)
+                first.resume.set()
+                await asyncio.gather(blocked, queued, disable, enable)
+                self.assertEqual([msg["id"] for msg in first.sent], [0, 1, 2, 3, 4])
+                await first.remote_close()
+                while api.session.connection_id != 2:
+                    await asyncio.sleep(0)
+                ready = await api.wait_until_ready()
+                self.assertEqual(
+                    ready.restoration, (RestorationResult("focusedAppChanged"),)
+                )
+                self.assertEqual(second.sent[1]["params"], first.sent[4]["params"])
+
+    async def test_admission_waiters_can_expire_or_cancel_independently(self) -> None:
+        socket = PausedSocket()
+        transport = Transport(lambda: [ADDRESS], WAVE_LINK_PROBE, queue_size=1)
+        self.addAsyncCleanup(transport.stop)
+        with patch("websockets.connect", AsyncMock(return_value=socket)):
+            async with asyncio.timeout(2):
+                transport.start()
+                ports = transport.ports
+                await ports.session_events.get()
+                put = ports.outgoing.put
+                await put(Request(1, 1, "blocked"))
+                await socket.started.wait()
+                await put(Request(1, 2, "queued"))
+                first = asyncio.create_task(put(Request(1, 3, "waiting")))
+                await asyncio.sleep(0)
+                # Invalid connections must still be rejected before admission.
+                with self.assertRaises(ConnectionError):
+                    await put(Request(2, 1, "inactive"))
+                deadline = asyncio.get_running_loop().time() + 0.02
+                with self.assertRaises(TimeoutError):
+                    await put(Request(1, 4, "expired", deadline=deadline))
+                last = asyncio.create_task(put(Request(1, 5, "last")))
+                await asyncio.sleep(0)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                socket.resume.set()
+                await last
+                replies = [await ports.incoming.get() for _ in range(3)]
+                self.assertEqual([r.request_id for r in replies], [1, 2, 5])
+                self.assertEqual([msg["id"] for msg in socket.sent], [0, 1, 2, 5])
+
     async def test_transport_closure_preserves_replies_and_unread_events(self) -> None:
         async def handler(socket: ServerConnection) -> None:
             await socket.recv()

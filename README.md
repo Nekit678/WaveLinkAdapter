@@ -499,8 +499,42 @@ except WaveLinkProtocolError as exc:
 python -m unittest discover -v
 ```
 
-The automated tests do not require a running Wave Link instance; they emulate
-the transport and API responses.
+The default suite runs without Wave Link. The `next_adapter` tests exercise
+19 methods and 16 notification types through a local test WebSocket server.
+
+### Integration with Wave Link 3.5
+
+Run the development adapter tests from the repository root with Wave Link
+3.5 (interface revision 3) and an active level meter. The base suite checks
+reads, cache contents, subscriptions and errors for missing sounds.
+
+```bash
+python -m unittest -v next_adapter.tests.live
+WAVELINK_SOAK_SECONDS=600 python -m unittest -v next_adapter.tests.live.LiveTests.test_soak
+```
+
+Set the following environment variables before running the base suite to enable
+additional checks. In PowerShell, use e.g. `$env:WAVELINK_RESTART = "1"`.
+
+| Variable | Test setup and behavior |
+|---|---|
+| `WAVELINK_WRITES=1` | Configure a channel, mix, input, output and an app on a software channel. The test reapplies current settings including the window mode and reassigns the last app to its existing channel. |
+| `WAVELINK_TEST_SOUND=Silence` | Put one short sound named `Silence` in its own empty category. The test plays it directly and by random selection within the category. |
+| `WAVELINK_RESTART=1` | When prompted, quit Wave Link completely and reopen it within 120 seconds. The test checks cache reset, restored subscriptions, fresh events and new reads. |
+| `WAVELINK_SOAK_SECONDS=600` | Keep mixer settings stable. The test subscribes to all local meters and checks the cache against four concurrent reads, pausing 0.2 seconds between batches. |
+| `WAVELINK_EVENT_SECONDS=300` | Trigger all 16 events within the specified time. Missing types are listed and fail the test. |
+
+For event coverage, change both the membership and settings of channels,
+mixes, inputs and outputs. Connect or disconnect a Wave Cast mixer, edit
+Soundboard categories and sounds, play a sound, switch window modes and
+change the focused app. Request a Stream Deck profile export to the test
+client reporting `SD`. Use a test setup where audio interruptions are safe.
+
+On the Windows test machine running Wave Link `3.5.0.5259`, all 19 methods
+responded and 14 notification types were observed. Testing
+`remoteMixersChanged` requires a second PC configured for Wave Cast. Opening
+compact windows left `getWindowMode` at `fullSized` and produced no
+`windowModeChanged`. The local test server covers both notification types.
 
 ## Project structure
 

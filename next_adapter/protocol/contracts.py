@@ -231,8 +231,6 @@ def revision_three_params(
         channel = ChannelUpdate.from_dict(params.to_dict())
         for mix in channel.mixes or ():
             if mix.mix_id is not None:
-                if mix.id is not None and mix.id != mix.mix_id:
-                    raise WaveLinkSchemaError("conflicting mixes.id and mixes.mixId")
                 mix.id, mix.mix_id = mix.mix_id, None
         _check_effects(channel.effects, "effects")
         return channel
@@ -289,14 +287,8 @@ GET_APPLICATION_INFO: Final = "getApplicationInfo"
 
 
 def validate_application(result: JsonValue) -> None:
-    """Reject other services and unsupported revisions during the connection probe."""
-    if not isinstance(result, dict) or result.get("appID") != "EWL":
-        raise ValueError("Unexpected appID")
-    revision = result.get("interfaceRevision")
-    if isinstance(revision, str) and revision.isdecimal():
-        revision = int(revision)
-    if type(revision) is not int or revision < 1:
-        raise ValueError("Invalid interfaceRevision")
+    """Apply the same metadata contract to the probe and subsequent reads."""
+    ApplicationInfo.from_dict(_object(result))
 
 
 def _check_sound(sound: Sound, path: str) -> None:

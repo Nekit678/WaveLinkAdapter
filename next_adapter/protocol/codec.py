@@ -12,6 +12,10 @@ from typing import Any, Literal, NamedTuple, Self, get_args, get_origin
 
 from ..messaging import JsonValue
 
+# Extensions have no model-defined depth. Leave room for copying cached models
+# and dispatching independent handler values on all supported Python versions.
+_MAX_JSON_DEPTH = 64
+
 
 class WaveLinkSchemaError(ValueError):
     """A value at the reported JSON path violates its model's contract."""
@@ -24,27 +28,31 @@ class _Member(NamedTuple):
     required: bool
 
 
-def _json(value: object, path: str) -> JsonValue:
-    """Detach arbitrary extension fields, rejecting non-JSON values at any depth."""
+def _json(value: object, path: str, depth: int = 0) -> JsonValue:
+    """Detach extension fields before they enter the typed cache."""
     if value is None or isinstance(value, (str, bool, int)):
         return value
     if isinstance(value, float) and math.isfinite(value):
         return value
+    if depth >= _MAX_JSON_DEPTH:
+        raise WaveLinkSchemaError(
+            f"{path} exceeds JSON nesting limit {_MAX_JSON_DEPTH}"
+        )
     if isinstance(value, list):
-        return [_json(item, f"{path}[{i}]") for i, item in enumerate(value)]
+        return [_json(item, f"{path}[{i}]", depth + 1) for i, item in enumerate(value)]
     if isinstance(value, dict):
-        return _object(value, path)
+        return _object(value, path, depth + 1)
     raise WaveLinkSchemaError(f"{path} requires a finite JSON value")
 
 
-def _object(value: object, path: str) -> dict[str, JsonValue]:
+def _object(value: object, path: str, depth: int = 0) -> dict[str, JsonValue]:
     if not isinstance(value, Mapping):
         raise WaveLinkSchemaError(f"{path} requires an object")
     result: dict[str, JsonValue] = {}
     for key, raw in value.items():
         if not isinstance(key, str):
             raise WaveLinkSchemaError(f"{path} requires string keys")
-        result[key] = _json(raw, f"{path}.{key}")
+        result[key] = _json(raw, f"{path}.{key}", depth)
     return result
 
 
@@ -102,7 +110,7 @@ def _convert(
 
 @dataclass(slots=True)
 class JsonModel:
-    """Base for typed Wave Link values with detached, forward-compatible extras."""
+    """Typed Wave Link value with detached extras of up to 64 nested containers."""
 
     extra: dict[str, JsonValue] = field(default_factory=dict, kw_only=True, repr=False)
 
@@ -115,7 +123,7 @@ class JsonModel:
             hints.update(get_annotations(base, eval_str=True))
         members = []
         for item in fields(cls):
-            if item.name == "extra":
+            if item.name == "extra" or item.metadata.get("json_ignore"):
                 continue
             first, *rest = item.name.split("_")
             key = first + "".join(word.capitalize() for word in rest)

@@ -12,6 +12,7 @@ from next_adapter.api import (
     ApplicationInfo,
     Channel,
     ChannelUpdate,
+    JsonValue,
     LevelMeterChanged,
     StateSnapshot,
     WaveLinkAPI,
@@ -109,6 +110,49 @@ class APISessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def request(self) -> Request:
         return await asyncio.wait_for(self.outgoing.get(), timeout=1)
+
+    async def test_invalid_probe_metadata_cannot_enable_commands(self) -> None:
+        async with aclosing(self.api.stream_sessions()) as sessions, asyncio.timeout(1):
+            await anext(sessions)
+            probe: JsonValue = {"appID": "EWL", "interfaceRevision": 3, "build": "bad"}
+            with self.assertLogs("next_adapter.runtime", level="WARNING"):
+                self.sessions.put_nowait(Connected(1, "local", probe))
+                self.assertEqual((await anext(sessions)).phase, "restoring")
+                self.assertEqual((await anext(sessions)).phase, "disconnected")
+            with self.assertRaises(WaveLinkDisconnectedError):
+                await self.api.get_channels()
+            await self.connect(2)
+            self.assertTrue(self.api.is_ready)
+
+    async def test_deep_extensions_do_not_break_cache_or_session(self) -> None:
+        await self.connect()
+        value: JsonValue = None
+        for _ in range(540):
+            value = [value]
+        channel: JsonValue = {"id": "bad", "extension": value}
+        read = asyncio.create_task(self.api.get_channels())
+        request = await self.request()
+        self.incoming.put_nowait(
+            Response(1, request.request_id, {"channels": [channel]})
+        )
+        with self.assertRaisesRegex(WaveLinkProtocolError, "getChannels result"):
+            await read
+        self.assertEqual(self.api.snapshot.channels, ())
+
+        received: list[Channel] = []
+        done = asyncio.Event()
+        self.api.on_typed("channelChanged", received.append)
+        self.api.on("after", lambda _: done.set())
+        with self.assertLogs("next_adapter.runtime", level="WARNING"):
+            self.notifications.put_nowait(Notification(1, "channelChanged", channel))
+            self.notifications.put_nowait(
+                Notification(1, "channelChanged", {"id": "ok"})
+            )
+            self.notifications.put_nowait(Notification(1, "after", {}))
+            await asyncio.wait_for(done.wait(), timeout=1)
+        self.assertEqual(received, [Channel("ok")])
+        self.assertEqual(self.api.snapshot.channels, (Channel("ok"),))
+        self.assertTrue(self.api.is_ready)
 
     async def test_readiness_and_shutdown_do_not_queue_commands(self) -> None:
         self.assertFalse(self.api.is_ready)

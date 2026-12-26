@@ -141,6 +141,8 @@ class State:
     """Keep the internal models separate from mutable RPC and callback values."""
 
     def __init__(self, info: ApplicationInfo | None = None) -> None:
+        # A metadata refresh must not change the wire format of an active session.
+        self._revision = int(info.interface_revision) if info is not None else None
         self._data = StateSnapshot(application_info=info)
         self._reads = {method: _ReadHistory() for method in CACHED_READS}
         self._order = count(1)
@@ -150,8 +152,7 @@ class State:
 
     @property
     def revision_three(self) -> bool:
-        info = self._data.application_info
-        return info is not None and info.interface_revision in (3, "3")
+        return self._revision == 3
 
     @contextmanager
     def pending_read(self, method: str) -> Iterator[int]:

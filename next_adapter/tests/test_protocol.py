@@ -77,6 +77,7 @@ from next_adapter.protocol.models import (
     WaveLinkSchemaError,
 )
 from next_adapter.transport import Incoming, Request, Response, TransportPorts
+from next_adapter.wave_link import WAVE_LINK_PROBE
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):
@@ -310,6 +311,18 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             ChannelUpdate(id="mic", is_muted=False),
         )
 
+    async def test_conflicting_mix_aliases_in_a_reply_or_notification(self) -> None:
+        data: JsonValue = {"id": "mic", "mixes": [{"id": "one", "mixId": "two"}]}
+        self.port.call.return_value = data
+        update = ChannelUpdate("mic", mixes=[ChannelMixUpdate(id="one")])
+        with self.assertRaisesRegex(ContractError, "setChannel result.*mixId"):
+            await self.protocol.call("setChannel", update)
+        self.port.next_notification.return_value = Notification(
+            1, "channelChanged", data
+        )
+        with self.assertRaisesRegex(ContractError, "channelChanged params.*mixId"):
+            await self.protocol.next_notification()
+
     async def test_nested_targets_match_by_id_across_wire_shapes(self) -> None:
         update = ChannelUpdate(
             id="mic", mixes=[ChannelMixUpdate(id="a"), ChannelMixUpdate(id="b")]
@@ -347,6 +360,23 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 "setInputDevice",
                 InputDeviceUpdate(id="dev", inputs=[InputUpdate(id="mic")]),
             )
+
+    async def test_probe_and_metadata_reads_reject_the_same_invalid_data(self) -> None:
+        invalid: list[JsonValue] = [
+            {"appID": "other", "interfaceRevision": 3},
+            {"appID": "EWL", "interfaceRevision": 0},
+            {"appID": "EWL", "interfaceRevision": "00"},
+            {"appID": "EWL", "interfaceRevision": "1_0"},
+            {"appID": "EWL", "interfaceRevision": "invalid"},
+            {"appID": "EWL", "interfaceRevision": 3, "build": "5259"},
+        ]
+        for data in invalid:
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError):
+                    WAVE_LINK_PROBE.validate(data)
+                self.port.call.return_value = data
+                with self.assertRaisesRegex(ContractError, "getApplicationInfo result"):
+                    await self.protocol.call("getApplicationInfo")
 
     async def test_application_plugin_and_app_routing_contracts(self) -> None:
         self.port.call.return_value = {"appID": "EWL", "interfaceRevision": "2"}

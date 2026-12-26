@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import unittest
+import weakref
 from contextlib import aclosing
 from typing import Any, assert_type
 from unittest.mock import AsyncMock, Mock, patch
@@ -26,7 +28,7 @@ from next_adapter.tests.test_transport import (
     FakeWaveLinkSocket,
     pause_close,
 )
-from next_adapter.transport import Transport
+from next_adapter.transport import Transport, TransportStopped
 
 
 class CompositionTests(unittest.IsolatedAsyncioTestCase):
@@ -149,6 +151,64 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(second.sent, first.sent)
                 self.assertEqual(connect.await_args_list[-1].args[0], OTHER)
         self.assertTrue(first.closed and second.closed)
+
+    async def test_reconnect_reserves_notification_capacity_for_new_session(
+        self,
+    ) -> None:
+        first = FakeWaveLinkSocket()
+        second = FakeWaveLinkSocket(ignored_methods={"getApplicationInfo"})
+        await second.respond(0, {"appID": "EWL", "interfaceRevision": 3})
+        await second.notify("channelChanged", {"id": "new"})
+        adapter = WaveLinkAdapter(
+            addresses=lambda: [ADDRESS], queue_size=1, reconnect_initial_delay=0.01
+        )
+        started = asyncio.Event()
+        received = asyncio.Event()
+
+        async def hold(_: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        adapter.api.on("hold", hold)
+        adapter.api.on_typed("channelChanged", lambda _: received.set())
+        with patch("websockets.connect", AsyncMock(side_effect=[first, second])):
+            async with asyncio.timeout(2), adapter as api:
+                await api.wait_until_ready()
+                await first.notify("hold", {})
+                await started.wait()
+                await first.notify("old", {})
+                await first.remote_close()
+                await received.wait()
+                self.assertEqual(api.session.connection_id, 2)
+                self.assertEqual(api.snapshot.channels, (Channel("new"),))
+
+    async def test_stop_releases_socket_and_unread_notifications(self) -> None:
+        adapter = WaveLinkAdapter(addresses=lambda: [ADDRESS])
+        socket = FakeWaveLinkSocket()
+        reference = weakref.ref(socket)
+        started = asyncio.Event()
+
+        async def hold(_: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        adapter.api.on("hold", hold)
+        with patch("websockets.connect", AsyncMock(return_value=socket)):
+            async with asyncio.timeout(2), adapter as api:
+                await api.wait_until_ready()
+                await socket.notify("hold", {})
+                await started.wait()
+                await socket.notify("queued", {"image": "unread"})
+                # The reply ensures the reader has processed the queued frame.
+                await api.get_application_info()
+        self.assertTrue(socket.closed)
+        del socket
+        gc.collect()
+        self.assertEqual(api.session.phase, "stopped")
+        with self.subTest("socket"):
+            self.assertIsNone(reference())
+        with self.subTest("unread frames"), self.assertRaises(TransportStopped):
+            await adapter._transport.ports.notifications.get()
 
     async def test_stop_from_handler_interrupts_pending_call(self) -> None:
         socket = FakeWaveLinkSocket(ignored_methods={"getChannels"})

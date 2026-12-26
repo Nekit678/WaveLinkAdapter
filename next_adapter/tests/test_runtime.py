@@ -602,6 +602,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await self.port.call("getChannels")
             self.assertEqual(self.port.state, StateSnapshot())
 
+    async def test_probe_revision_controls_wire_format_across_metadata_reads(
+        self,
+    ) -> None:
+        self.runtime.start()
+        probe: JsonValue = {"appID": "EWL", "interfaceRevision": "03"}
+        self.sessions.put_nowait(Connected(1, "local", probe))
+        await self.port.wait_until_ready(timeout=1)
+        main = MainOutput("dev", "phones")
+        expected = {"mainOutput": main.to_dict()}
+        for refresh in (False, True):
+            if refresh:
+                self.messaging.call.return_value = {
+                    "appID": "EWL",
+                    "interfaceRevision": 2,
+                }
+                await self.port.call("getApplicationInfo")
+                self.assertEqual(
+                    self.port.state.application_info, ApplicationInfo("EWL", 2)
+                )
+            self.messaging.call.return_value = expected
+            await self.port.call("setOutputDevice", main)
+            self.messaging.call.assert_awaited_with(
+                "setOutputDevice", expected, timeout=None, expected_connection_id=1
+            )
+
     async def test_revision_three_uses_current_request_shapes(self) -> None:
         self.runtime.start()
         self.sessions.put_nowait(
@@ -687,6 +712,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.messaging.call.assert_awaited_once_with(
             "setSubscription", per_mix.to_dict(), timeout=None, expected_connection_id=2
         )
+
+    async def test_invalid_meter_key_reaches_protocol_validation(self) -> None:
+        await self.connect()
+        update = meter("a")
+        setattr(update.level_meter_changed, "id", [])
+        with self.assertRaisesRegex(ContractError, "levelMeterChanged.id"):
+            await self.port.call("setSubscription", update)
+        self.messaging.call.assert_not_awaited()
 
     async def test_restore_only_confirmed_subscriptions_and_plugin_snapshot(
         self,
@@ -1072,6 +1105,44 @@ class RuntimeMessagingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.port.wait_until_ready(), 2)
             self.assertTrue(self.outgoing.empty())
 
+    async def test_meter_history_is_released_while_other_updates_are_pending(
+        self,
+    ) -> None:
+        async with asyncio.timeout(2):
+            pending = asyncio.create_task(
+                self.port.call("setSubscription", meter("old"))
+            )
+            request = await self.outgoing.get()
+            await self.subscribe(meter("old", False))
+            for index in range(10):
+                await self.subscribe(meter(str(index)))
+                await self.subscribe(meter(str(index), False))
+            # Only the pending enable still needs a record of its later removal.
+            retained = len(self.runtime._subscriptions._confirmed)
+            self.incoming.put_nowait(Response(1, request.request_id, request.params))
+            await pending
+            self.assertEqual(retained, 1)
+            self.assertFalse(self.runtime._subscriptions._confirmed)
+            self.assertEqual(list(self.runtime._subscriptions.restoration()), [])
+
+    async def test_reverse_meter_replies_restore_in_registration_order(self) -> None:
+        async with asyncio.timeout(2):
+            first = asyncio.create_task(self.port.call("setSubscription", meter("a")))
+            request = await self.outgoing.get()
+            await self.subscribe(meter("b"))
+            await self.subscribe(meter("a"))
+            self.incoming.put_nowait(Response(1, request.request_id, request.params))
+            await first
+            self.sessions.put_nowait(Disconnected(1, "lost", 3))
+            self.sessions.put_nowait(connected(2))
+            for sub_id in ("a", "b"):
+                restored = await self.outgoing.get()
+                self.assertEqual(restored.params, meter(sub_id).to_dict())
+                self.incoming.put_nowait(
+                    Response(2, restored.request_id, restored.params)
+                )
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+
     async def test_target_removal_only_supersedes_earlier_meter_requests(self) -> None:
         async with asyncio.timeout(2):
             old = asyncio.create_task(self.port.call("setSubscription", meter("old")))
@@ -1096,6 +1167,22 @@ class RuntimeMessagingTests(unittest.IsolatedAsyncioTestCase):
             self.incoming.put_nowait(Response(2, 1, restored.params))
             self.assertEqual(await self.port.wait_until_ready(), 2)
             self.assertTrue(self.outgoing.empty())
+
+    async def test_late_removal_preserves_order_of_new_registrations(self) -> None:
+        async with asyncio.timeout(2):
+            await self.subscribe(meter("a"))
+            removal = asyncio.create_task(
+                self.port.call("setSubscription", meter("a", False))
+            )
+            request = await self.outgoing.get()
+            for sub_id in ("b", "a", "c", "a"):
+                await self.subscribe(meter(sub_id))
+            self.incoming.put_nowait(Response(1, request.request_id, request.params))
+            await removal
+            self.assertEqual(
+                list(self.runtime._subscriptions.restoration()),
+                [("setSubscription", meter(sub_id)) for sub_id in ("b", "a", "c")],
+            )
 
     async def test_failed_disable_does_not_supersede_a_pending_enable(self) -> None:
         async with asyncio.timeout(2):

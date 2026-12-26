@@ -22,6 +22,19 @@ class ApplicationInfo(JsonModel):
     version: str | None = None
     build: int | None = None
 
+    def _validate_model(self) -> None:
+        if self.app_id != "EWL":
+            raise WaveLinkSchemaError("Unexpected appID")
+        # Preserve the wire spelling, including decimal strings from older builds.
+        revision = self.interface_revision
+        if isinstance(revision, str) and revision.isdecimal():
+            try:
+                revision = int(revision)
+            except ValueError as exc:
+                raise WaveLinkSchemaError("Invalid interfaceRevision") from exc
+        if type(revision) is not int or revision < 1:
+            raise WaveLinkSchemaError("Invalid interfaceRevision")
+
 
 @dataclass(slots=True)
 class IdentifiedObject(JsonModel):
@@ -79,6 +92,8 @@ class _MixTarget(JsonModel):
     def _validate_model(self) -> None:
         if self.id is None and self.mix_id is None:
             raise WaveLinkSchemaError(f"{type(self).__name__} requires id or mixId")
+        if self.id is not None and self.mix_id is not None and self.id != self.mix_id:
+            raise WaveLinkSchemaError("conflicting mixes.id and mixes.mixId")
 
     @property
     def identifier(self) -> str:
@@ -378,11 +393,16 @@ class Sound(IdentifiedObject):
     image: SoundImage | None = None
     is_playing: bool | None = field(default=None, metadata={"json_name": "isPlaying"})
     progress: float | None = None
+    # Dataclass equality and replace() must preserve an explicit categoryId reset.
+    _category_cleared: bool = field(
+        default=False, kw_only=True, repr=False, metadata={"json_ignore": True}
+    )
 
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        # Kept outside dataclass fields so it never becomes a wire property.
-        self._category_cleared = False
+    def __setattr__(self, name: str, value: object) -> None:
+        # Assigning a category supersedes an earlier explicit null.
+        if name == "category_id" and value is not None:
+            self._category_cleared = False
+        super().__setattr__(name, value)
 
     @property
     def has_category_id(self) -> bool:
