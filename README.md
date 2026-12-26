@@ -47,8 +47,8 @@ console that runs in a browser without Node.js or a separate build step.
 > owners.
 
 > [!IMPORTANT]
-> This branch replaces `WaveLinkClient` from 0.1.1 with `WaveLinkAdapter` and
-> `WaveLinkAPI`. Install from source for the examples below. The
+> Version 0.2.0 replaces `WaveLinkClient` from 0.1.1 with `WaveLinkAdapter` and
+> `WaveLinkAPI`. The
 > [migration guide](https://github.com/Nekit678/WaveLinkAdapter/blob/main/docs/MIGRATION.md)
 > covers breaking changes, including connection readiness and typed RPC calls.
 
@@ -67,6 +67,8 @@ console that runs in a browser without Node.js or a separate build step.
 - [Error handling](#error-handling)
 - [Tests](#tests)
 - [Project structure](#project-structure)
+- [Architecture](https://github.com/Nekit678/WaveLinkAdapter/blob/main/docs/ARCHITECTURE.md)
+- [Changelog](https://github.com/Nekit678/WaveLinkAdapter/blob/main/CHANGELOG.md)
 
 ## Features
 
@@ -109,8 +111,14 @@ Python 3.11 is required because the client uses `asyncio.timeout()`.
 
 ## Installation
 
-The published `0.1.1` release uses the previous API. To run this branch,
-clone the repository, create a virtual environment and install the checkout.
+Install the library from PyPI in a Python 3.11+ virtual environment.
+
+```bash
+python -m pip install "wavelink-adapter==0.2.0"
+```
+
+For the Web Mixer example or development, clone the repository and install
+the checkout in a separate environment.
 
 ```bash
 git clone https://github.com/Nekit678/WaveLinkAdapter.git
@@ -341,6 +349,11 @@ channels = await api.call("getChannels", timeout=2.0)
 result = await api.call("setChannel", ChannelUpdate(channel_id, is_muted=True))
 ```
 
+For a JSON-RPC gateway, use `decode_params(method, params)` from
+`wavelink_adapter.protocol` before calling `api.call()`. Pass its result to
+`encode_result(method, result)` to restore the wire format, including the
+wrapper around empty collections. Both functions preserve unregistered JSON.
+
 ## Events and state
 
 A raw event handler receives the original notification parameters:
@@ -394,11 +407,21 @@ Wave Cast meters have separate subscriptions.
 sending a request. Getters and notifications populate the cache. Use a
 setter's return value for the immediate result.
 
+If the transport notification queue fills up, the adapter logs the event
+name and drops the incoming notification so RPC replies can still get through.
+The cache may then be stale. Refresh the affected collection with its getter,
+for example `await api.get_channels()`, before reading `api.snapshot` again.
+An overflowing event stream drops new events only for that consumer.
+`stream_sessions()` drops the oldest queued transition to retain the latest one.
+
 ### Reconnection behavior
 
 The adapter retries failed connections by default, including at startup. A
 disconnect clears the cache. In-flight requests are never replayed. A call
 before readiness raises `WaveLinkDisconnectedError`.
+With `auto_reconnect=False`, a failed connection attempt ends the session.
+Both `api.session.reason` and the error from `wait_until_ready()` retain
+the cause.
 
 Observe `api.stream_sessions()` for the current status and subsequent changes.
 On each new ready session, refresh the collections you need. Check
@@ -410,6 +433,10 @@ not be restored. Local handlers remain registered across reconnects.
 The default address provider reads `ws-info.json` and tries ports 1884–1893.
 For a fixed endpoint, supply a function that returns candidate URLs. The
 adapter calls it again on every connection attempt.
+The provider runs in a worker thread. Keep it bounded because stopping the
+adapter cannot interrupt a running synchronous function. An `OSError` or
+`ValueError` from the provider produces a `failed` status with a reason.
+With automatic reconnection enabled, the adapter then retries discovery.
 
 ```python
 from wavelink_adapter import WaveLinkAdapter
@@ -421,7 +448,7 @@ adapter = WaveLinkAdapter(addresses=lambda: ["ws://127.0.0.1:1884"])
 |---|:---:|---|
 | `addresses` | `discover_addresses` | Provide WebSocket addresses in order of preference. Each candidate is verified. |
 | `rpc_timeout` | `10.0` | RPC timeout in seconds. `None` disables it. |
-| `open_timeout`, `close_timeout` | `3.0` each | Time to open or close one connection. |
+| `open_timeout`, `close_timeout` | `3.0` each | Time to open or close one connection. A stalled close aborts the socket at the deadline. |
 | `probe_timeout`, `send_timeout` | `10.0` each | Time to verify the service or send a request. |
 | `queue_size` | `256` | Capacity of each transport queue. Event streams have independent limits. |
 | `auto_reconnect` | `True` | Retry after failed attempts and connection loss. |
@@ -547,11 +574,13 @@ WaveLinkAdapter/
 │       ├── runtime/              # Sessions, cache, events and subscriptions
 │       ├── protocol/             # Typed models and RPC contracts
 │       ├── messaging.py          # Request IDs, response matching and deadlines
+│       ├── rpc_errors.py         # Shared RPC failures
 │       ├── transport/            # WebSocket and JSON-RPC
 │       ├── wave_link.py          # Discovery and service probe
 │       └── py.typed              # PEP 561 typing marker
 ├── tests/                        # Offline suite and opt-in live.py
-├── docs/                         # Migration guides
+├── CHANGELOG.md                  # Release history
+├── docs/                         # Architecture and migration guides
 └── examples/
     └── web_mixer/
         ├── server.py             # HTTP / WebSocket gateway

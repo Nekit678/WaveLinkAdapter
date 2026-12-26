@@ -26,11 +26,10 @@ Of the 46 public methods on `WaveLinkClient`, 32 have the same signature on
 on `on_typed` and `off_typed`, and the four `stream_*` methods. Sections 1, 2
 and 4 list replacements for the six removed methods.
 
-To try this revision, activate a fresh Python 3.11+ virtual environment and
-install the checkout from the repository root.
+Activate a fresh Python 3.11+ virtual environment and install version 0.2.0.
 
 ```bash
-python -m pip install -e .
+python -m pip install "wavelink-adapter==0.2.0"
 ```
 
 ## 1. Update imports and startup
