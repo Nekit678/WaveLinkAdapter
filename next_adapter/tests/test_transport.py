@@ -626,6 +626,23 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             await receive(transport.ports.session_events)
         discovery.assert_not_called()
 
+    async def test_request_stop_rejects_work_before_socket_finishes_closing(
+        self,
+    ) -> None:
+        socket = FakeWaveLinkSocket()
+        transport = await self.connected(socket)
+        with pause_close(socket) as (closing, release):
+            transport.request_stop()
+            with self.assertRaises(TransportStopped):
+                transport.start()
+            with self.assertRaises(TransportStopped):
+                await transport.ports.outgoing.put(Request(1, 1, "late"))
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            self.assertFalse(socket.closed)
+            release.set()
+            await transport.stop()
+        self.assertTrue(socket.closed)
+
     async def test_stop_finishes_closing_rejected_socket(self) -> None:
         socket = FakeWaveLinkSocket(ignored_methods={"getApplicationInfo"})
         with pause_close(socket) as (closing, release):

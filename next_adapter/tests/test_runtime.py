@@ -402,6 +402,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeStopped):
             self.runtime.start()
 
+    async def test_handler_can_await_stop_in_a_child_task(self) -> None:
+        await self.connect()
+        stopped = asyncio.Event()
+
+        async def handler(_: object) -> None:
+            await asyncio.create_task(self.runtime.stop())
+            stopped.set()
+
+        self.port.on("shutdown", handler)
+        self.notifications.put_nowait(Notification(1, "shutdown", None))
+        await asyncio.wait_for(stopped.wait(), timeout=1)
+        self.assertEqual(self.port.session.phase, "stopped")
+
+    async def test_task_outliving_its_handler_waits_for_the_next_handler_to_exit(
+        self,
+    ) -> None:
+        await self.connect()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        tasks: list[asyncio.Task[None]] = []
+
+        async def stop_later() -> None:
+            await started.wait()
+            await self.runtime.stop()
+
+        def schedule(_: object) -> None:
+            tasks.append(asyncio.create_task(stop_later()))
+
+        async def block(_: object) -> None:
+            started.set()
+            try:
+                await release.wait()
+            finally:
+                finished.set()
+
+        self.port.on("schedule", schedule)
+        self.port.on("block", block)
+        await self.notify("schedule", None)
+        self.notifications.put_nowait(Notification(1, "block", None))
+        try:
+            await asyncio.wait_for(tasks[0], timeout=1)
+            self.assertTrue(finished.is_set())
+        finally:
+            release.set()
+
     async def test_cancelling_current_handler_task_keeps_session_alive(self) -> None:
         await self.connect()
         received: list[object] = []

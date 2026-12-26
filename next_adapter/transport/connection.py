@@ -177,8 +177,8 @@ class Transport:
         if self._task is None:
             self._task = asyncio.create_task(self._run(), name="WaveLinkTransport")
 
-    async def stop(self) -> None:
-        """Stop retries, close the socket and wake blocked queue users."""
+    def request_stop(self) -> None:
+        """Cancel connection attempts and reject sends now. Await stop() to finish."""
         if not self._stopped:
             self._stopped = True
             # Reject new commands immediately. The other queues still have producers
@@ -186,6 +186,10 @@ class Transport:
             self._queues.outgoing.close()
             if self._task is not None:
                 self._task.cancel()
+
+    async def stop(self) -> None:
+        """Stop retries, close the socket and wake blocked queue users."""
+        self.request_stop()
         if self._task is not None:
             await asyncio.wait([self._task])
             if not self._task.cancelled():

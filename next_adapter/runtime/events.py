@@ -6,12 +6,14 @@ import asyncio
 import inspect
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import TypeAlias, TypeVar
 
 from ..protocol import NOTIFICATION_REGISTRY, JsonValue, WaveLinkEvent
 
 _logger = logging.getLogger(__name__)
+_handler_invocation: ContextVar[object] = ContextVar("handler_invocation", default=None)
 T = TypeVar("T")
 _Handler: TypeAlias = Callable[[T], Awaitable[None] | None]
 EventHandler: TypeAlias = _Handler[JsonValue]
@@ -47,14 +49,13 @@ class EventDispatcher:
         self._raw: dict[str, list[EventHandler]] = {}
         self._typed: dict[str, list[TypedEventHandler]] = {}
         self._streams: set[asyncio.Queue[WaveLinkEvent | None]] = set()
-        self._owners: dict[asyncio.Task[None], asyncio.Task[None]] = {}
+        self._owners: dict[object, asyncio.Task[None]] = {}
         self._closed = False
 
     @property
     def handler_owner(self) -> asyncio.Task[None] | None:
-        """The session waiting for this handler, including during cancellation."""
-        task = asyncio.current_task()
-        return self._owners.get(task) if task is not None else None
+        """The session waiting for this handler or one of its child tasks."""
+        return self._owners.get(_handler_invocation.get())
 
     def on(self, method: str, handler: EventHandler) -> None:
         _register(self._raw, method, handler)
@@ -142,12 +143,15 @@ class EventDispatcher:
     async def _run_handler(
         self, owner: asyncio.Task[None], handler: _Handler[T], value: T
     ) -> None:
-        task = asyncio.current_task()
-        assert task is not None
-        self._owners[task] = owner
+        # Child tasks inherit only the marker. Once the handler exits, surviving
+        # tasks must neither retain the session nor bypass a later shutdown.
+        invocation = object()
+        token = _handler_invocation.set(invocation)
+        self._owners[invocation] = owner
         try:
             result = handler(deepcopy(value))
             if inspect.isawaitable(result):
                 await result
         finally:
-            del self._owners[task]
+            del self._owners[invocation]
+            _handler_invocation.reset(token)
