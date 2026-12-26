@@ -6,7 +6,28 @@ from contextlib import aclosing
 from typing import assert_type
 from unittest.mock import AsyncMock, call
 
-from wavelink_adapter.models import (
+from next_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
+from next_adapter.protocol import (
+    Connected,
+    ConnectionFailed,
+    ContractError,
+    Disconnected,
+    DynamicMethod,
+    JsonValue,
+    MessagingStopped,
+    Protocol,
+    ProtocolNotification,
+    ProtocolPort,
+    RemoteMixer,
+    ResponseInfo,
+    SessionEvent,
+    SetPluginInfoParams,
+    Sound,
+    SoundCategory,
+    WaveLinkEvent,
+    WindowMode,
+)
+from next_adapter.protocol.models import (
     ApplicationInfo,
     Channel,
     ChannelMixUpdate,
@@ -29,28 +50,6 @@ from wavelink_adapter.models import (
     OutputUpdate,
     SetOutputDeviceParams,
     SubscriptionUpdate,
-)
-
-from next_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
-from next_adapter.protocol import (
-    Connected,
-    ConnectionFailed,
-    ContractError,
-    Disconnected,
-    DynamicMethod,
-    JsonValue,
-    MessagingStopped,
-    Protocol,
-    ProtocolNotification,
-    ProtocolPort,
-    RemoteMixer,
-    ResponseInfo,
-    SessionEvent,
-    SetPluginInfoParams,
-    Sound,
-    SoundCategory,
-    WaveLinkEvent,
-    WindowMode,
 )
 from next_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, StateSnapshot
 from next_adapter.transport import Incoming, Request, Response, TransportPorts
@@ -110,6 +109,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 "is_ready",
                 "connection_id",
                 "wait_until_ready",
+                "session",
+                "stream_sessions",
                 "call",
                 "state",
                 "on",

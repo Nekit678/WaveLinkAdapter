@@ -7,23 +7,6 @@ from time import monotonic_ns
 from typing import Literal, NewType, cast, overload
 from typing import Protocol as TypingProtocol
 
-from wavelink_adapter.models import (
-    ApplicationInfo,
-    Channel,
-    ChannelUpdate,
-    InputDevice,
-    InputDeviceUpdate,
-    JsonModel,
-    Mix,
-    MixUpdate,
-    OutputDevices,
-    OutputDeviceUpdateParams,
-    OutputDeviceUpdateResult,
-    PluginInfoResult,
-    SubscriptionUpdate,
-    WaveLinkSchemaError,
-)
-
 from ..messaging import (
     Connected,
     JsonValue,
@@ -43,13 +26,27 @@ from .contracts import (
     revision_three_params,
 )
 from .models import (
+    ApplicationInfo,
+    Channel,
+    ChannelUpdate,
     CommandResult,
+    InputDevice,
+    InputDeviceUpdate,
+    JsonModel,
+    Mix,
+    MixUpdate,
+    OutputDevices,
+    OutputDeviceUpdateParams,
+    OutputDeviceUpdateResult,
+    PluginInfoResult,
     RemoteMixer,
     Sound,
     SoundCategory,
+    SubscriptionUpdate,
     TriggerRandomSoundParams,
     TriggerRandomSoundResult,
     TriggerSoundParams,
+    WaveLinkSchemaError,
     WindowMode,
 )
 

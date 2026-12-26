@@ -10,7 +10,16 @@ from dataclasses import dataclass, field, fields, replace
 from itertools import count
 from typing import TypeGuard, TypeVar, cast
 
-from wavelink_adapter.models import (
+from ..protocol import (
+    JsonValue,
+    MethodResult,
+    RemoteMixer,
+    Sound,
+    SoundCategory,
+    WaveLinkEvent,
+    WindowMode,
+)
+from ..protocol.models import (
     ApplicationInfo,
     Channel,
     FocusedAppChanged,
@@ -21,16 +30,6 @@ from wavelink_adapter.models import (
     Mix,
     OutputDevice,
     OutputDevices,
-)
-
-from ..protocol import (
-    JsonValue,
-    MethodResult,
-    RemoteMixer,
-    Sound,
-    SoundCategory,
-    WaveLinkEvent,
-    WindowMode,
 )
 
 T = TypeVar("T", bound=IdentifiedObject)

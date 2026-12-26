@@ -1,8 +1,8 @@
 """Typed Wave Link calls and notifications over a Messaging port.
 
-Use the installed project's models with a connected port, for example::
+Use the protocol models with a connected port, for example::
 
-    from wavelink_adapter.models import ChannelUpdate
+    from next_adapter.protocol.models import ChannelUpdate
     from next_adapter.protocol import Connected, Protocol, ProtocolPort
 
     protocol = Protocol(messaging.port)
@@ -32,9 +32,8 @@ Runtime keeps remote changes separate from local channels and mixes.
 
 For revision 3, Runtime wraps direct setOutputDevice updates and converts
 setChannel mixId references to id. When calling Protocol directly, supply
-SetOutputDeviceParams and ChannelMixUpdate(id=...) from wavelink_adapter.models.
-The installed client's device models retain gain.unit, micPcMix.stepSize and
-output.supportsMute in the corresponding model's extra dictionary.
+SetOutputDeviceParams and ChannelMixUpdate(id=...) from next_adapter.protocol.models.
+Device models expose gain.unit, mic_pc_mix.step_size and output.supports_mute.
 """
 
 from ..messaging import (

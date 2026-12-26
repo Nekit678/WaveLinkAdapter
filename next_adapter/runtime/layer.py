@@ -11,8 +11,6 @@ from dataclasses import dataclass
 from time import monotonic_ns
 from typing import Protocol, cast
 
-from wavelink_adapter.models import JsonModel, SubscriptionUpdate
-
 from ..protocol import (
     Connected,
     ContractError,
@@ -30,7 +28,9 @@ from ..protocol import (
     application_info_from_probe,
     prepare_revision_three_call,
 )
+from ..protocol.models import JsonModel, SubscriptionUpdate
 from .events import EventDispatcher, EventHandler, TypedEventHandler
+from .session import SessionMonitor, SessionStatus, restoration_result
 from .state import CACHED_READS, State, StateSnapshot
 from .subscriptions import Subscriptions
 
@@ -51,6 +51,13 @@ class RuntimePort(WaveLinkCalls, Protocol):
     def connection_id(self) -> int | None: ...
 
     async def wait_until_ready(self, timeout: float | None = None) -> int: ...
+
+    @property
+    def session(self) -> SessionStatus: ...
+
+    def stream_sessions(
+        self, *, queue_size: int = 256
+    ) -> AsyncGenerator[SessionStatus, None]: ...
 
     @property
     def state(self) -> StateSnapshot: ...
@@ -75,11 +82,20 @@ class _RuntimePort:
 
     @property
     def is_ready(self) -> bool:
-        return self._runtime._ready
+        return self.session.is_ready
 
     @property
     def connection_id(self) -> int | None:
         return self._runtime._connection_id
+
+    @property
+    def session(self) -> SessionStatus:
+        return self._runtime._sessions.current
+
+    def stream_sessions(
+        self, *, queue_size: int = 256
+    ) -> AsyncGenerator[SessionStatus, None]:
+        return self._runtime._sessions.stream(queue_size)
 
     @property
     def state(self) -> StateSnapshot:
@@ -132,8 +148,7 @@ class Runtime:
         self._subscriptions = Subscriptions()
         self._events = EventDispatcher()
         self._state = State()
-        self._connection_id: int | None = None
-        self._ready = False
+        self._sessions = SessionMonitor()
         self._changed = asyncio.Event()
         self._stopped = False
         self._task: asyncio.Task[None] | None = None
@@ -147,6 +162,13 @@ class Runtime:
     def port(self) -> RuntimePort:
         """Return the same API-facing handle across reconnects."""
         return self._port
+
+    @property
+    def _connection_id(self) -> int | None:
+        status = self._sessions.current
+        if status.phase in ("restoring", "ready"):
+            return status.connection_id
+        return None
 
     def _check_open(self) -> None:
         if self._stopped:
@@ -176,21 +198,25 @@ class Runtime:
         if self._stopped:
             return
         self._stopped = True
-        self._disconnect()
+        self._reset_session(SessionStatus("stopped"))
         self._early_notification = None
         self._events.close()
         self._changed.set()
         if self._reader is not None and self._reader is not asyncio.current_task():
             self._reader.cancel()
 
-    def _disconnect(self) -> None:
-        self._ready = False
-        self._connection_id = None
+    def _reset_session(self, status: SessionStatus) -> None:
+        self._sessions.publish(status)
         self._state = State()
         self._events.discard_buffered()
         owner = self._events.handler_owner
+        current = asyncio.current_task()
         for worker in self._workers:
-            if worker is not owner and not worker.cancelling():
+            if (
+                worker is not owner
+                and worker is not current
+                and not worker.cancelling()
+            ):
                 worker.cancel()
 
     async def _wait_ready(self) -> int:
@@ -198,8 +224,9 @@ class Runtime:
             self._check_open()
             if self._task is None:
                 raise ConnectionError("Runtime has not started")
-            if self._ready and self._connection_id is not None:
-                return self._connection_id
+            status = self._sessions.current
+            if status.is_ready and status.connection_id is not None:
+                return status.connection_id
             self._changed.clear()
             await self._changed.wait()
 
@@ -213,20 +240,23 @@ class Runtime:
         try:
             while not self._stopped:
                 event = await self._protocol.next_session_event()
-                if (
-                    isinstance(event, Disconnected)
-                    and event.connection_id != self._connection_id
-                ):
-                    continue
-                self._disconnect()
-                if isinstance(event, Connected):
-                    self._connection_id = event.connection_id
+                if isinstance(event, Disconnected):
+                    if event.connection_id == self._connection_id:
+                        self._reset_session(
+                            SessionStatus(
+                                "disconnected", event.connection_id, event.reason
+                            )
+                        )
+                elif isinstance(event, Connected):
+                    self._reset_session(SessionStatus("restoring", event.connection_id))
                     worker = group.create_task(
                         self._serve(event),
                         name=f"WaveLinkSession-{event.connection_id}",
                     )
                     self._workers.add(worker)
                     worker.add_done_callback(self._workers.discard)
+                else:
+                    self._reset_session(SessionStatus("failed", reason=event.reason))
         except MessagingStopped:
             pass
         finally:
@@ -241,6 +271,7 @@ class Runtime:
             except ContractError as exc:
                 _logger.warning("Ignoring invalid probe metadata: %s", exc)
 
+        results = []
         for method, params in self._subscriptions.restoration():
             if connection_id != self._connection_id:
                 return
@@ -248,18 +279,29 @@ class Runtime:
                 await self._protocol.call(
                     DynamicMethod(method), params, expected_connection_id=connection_id
                 )
-            except ConnectionError:
+            except ConnectionError as exc:
+                if connection_id == self._connection_id:
+                    self._reset_session(
+                        SessionStatus(
+                            "disconnected", connection_id, str(exc) or "Connection lost"
+                        )
+                    )
                 return
             except Exception as exc:
+                results.append(restoration_result(params, exc))
                 _logger.warning(
                     "Could not restore %s on connection %d: %s",
                     method,
                     connection_id,
                     exc,
                 )
+            else:
+                results.append(restoration_result(params, None))
         if connection_id != self._connection_id:
             return
-        self._ready = True
+        self._sessions.publish(
+            SessionStatus("ready", connection_id, restoration=tuple(results))
+        )
         self._changed.set()
         await self._read_notifications(connection_id)
 
@@ -273,7 +315,7 @@ class Runtime:
     ) -> MethodResult | JsonValue:
         self._check_open()
         connection_id = self._connection_id
-        if connection_id is None or not self._ready:
+        if connection_id is None or not self._sessions.current.is_ready:
             raise ConnectionError("Wave Link session is not ready")
         if expected_connection_id is not None:
             if type(expected_connection_id) is not int or expected_connection_id < 1:

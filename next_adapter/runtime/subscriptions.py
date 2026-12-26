@@ -6,13 +6,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 
-from wavelink_adapter.models import (
+from ..protocol import SetPluginInfoParams
+from ..protocol.models import (
     FocusedAppSubscription,
     LevelMeterSubscription,
     SubscriptionUpdate,
 )
-
-from ..protocol import SetPluginInfoParams
 
 MeterKey = tuple[str, str, str | None]
 

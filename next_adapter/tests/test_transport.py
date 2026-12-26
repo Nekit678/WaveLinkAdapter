@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypeVar
@@ -31,11 +31,66 @@ from next_adapter.transport import (
     TransportStopped,
 )
 from next_adapter.wave_link import WAVE_LINK_PROBE, discover_addresses
-from tests.test_client import FakeWaveLinkSocket
 
 T = TypeVar("T")
 ADDRESS = "ws://127.0.0.1:1884"
 OTHER = "ws://127.0.0.1:1885"
+
+
+class FakeWaveLinkSocket:
+    """Answer the transport probe and echo method names unless a test takes over."""
+
+    def __init__(
+        self,
+        *,
+        ignored_methods: set[str] | None = None,
+        failing_methods: set[str] | None = None,
+    ) -> None:
+        self.ignored_methods = ignored_methods or set()
+        self.failing_methods = failing_methods or set()
+        self.sent: list[dict[str, JsonValue]] = []
+        self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[str]:
+        while (frame := await self.incoming.get()) is not None:
+            yield frame
+
+    async def send(self, raw: str) -> None:
+        request = json.loads(raw)
+        method = request["method"]
+        if method in self.failing_methods:
+            raise OSError("socket write failed")
+        self.sent.append(request)
+        if method in self.ignored_methods:
+            return
+        if method == "getApplicationInfo":
+            await self.respond(request["id"], {"appID": "EWL", "interfaceRevision": 1})
+        else:
+            await self.respond(request["id"], {"method": method})
+
+    async def _frame(self, **fields: JsonValue) -> None:
+        await self.incoming.put(json.dumps({"jsonrpc": "2.0", **fields}))
+
+    async def respond(self, request_id: int, result: JsonValue) -> None:
+        await self._frame(id=request_id, result=result)
+
+    async def respond_error(
+        self, request_id: int, code: int, message: str, data: JsonValue
+    ) -> None:
+        error: JsonValue = {"code": code, "message": message, "data": data}
+        await self._frame(id=request_id, error=error)
+
+    async def notify(self, method: str, params: JsonValue) -> None:
+        await self._frame(method=method, params=params)
+
+    async def remote_close(self) -> None:
+        await self.incoming.put(None)
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            await self.remote_close()
 
 
 async def receive(port: Reader[T]) -> T:
