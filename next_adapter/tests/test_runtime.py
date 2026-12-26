@@ -9,11 +9,15 @@ from unittest.mock import AsyncMock, call
 from wavelink_adapter.models import (
     ApplicationInfo,
     Channel,
+    ChannelMixUpdate,
     ChannelUpdate,
+    EffectUpdate,
     FocusedAppChanged,
     FocusedAppSubscription,
     Input,
     InputDevice,
+    InputDeviceUpdate,
+    InputUpdate,
     LevelMeterChanged,
     LevelMeterSubscription,
     MainOutput,
@@ -21,6 +25,9 @@ from wavelink_adapter.models import (
     Mix,
     Output,
     OutputDevice,
+    OutputDeviceUpdate,
+    OutputUpdate,
+    SetOutputDeviceParams,
     SubscriptionUpdate,
 )
 
@@ -36,10 +43,14 @@ from next_adapter.protocol import (
     Protocol,
     ProtocolNotification,
     ProtocolPort,
+    RemoteMixer,
     ResponseInfo,
     SessionEvent,
     SetPluginInfoParams,
+    Sound,
+    SoundCategory,
     WaveLinkEvent,
+    WindowMode,
 )
 from next_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, StateSnapshot
 from next_adapter.transport import Incoming, Request, Response, TransportPorts
@@ -253,6 +264,87 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
+    async def test_soundboard_and_window_reads_share_state_with_events(self) -> None:
+        await self.connect()
+        self.messaging.call.side_effect = [
+            {"categories": [{"id": "fx", "name": "Effects"}]},
+            {
+                "sounds": [
+                    {
+                        "id": "bell",
+                        "friendlyName": "Bell",
+                        "categoryId": "fx",
+                        "isPlaying": False,
+                    }
+                ]
+            },
+            {"windowMode": "fullSized"},
+        ]
+        await self.port.call("getSoundCategories")
+        sounds = await self.port.call("getSounds")
+        await self.port.call("getWindowMode")
+        before = self.port.state
+        self.assertEqual(before.sound_categories, (SoundCategory("fx", "Effects"),))
+        self.assertEqual(before.window_mode, WindowMode("fullSized"))
+        sounds[0].friendly_name = "changed by caller"
+        received: list[WaveLinkEvent] = []
+        self.port.on_typed("soundChanged", received.append)
+        await self.notify("soundChanged", {"id": "bell", "isPlaying": True})
+        playing = Sound("bell", friendly_name="Bell", category_id="fx", is_playing=True)
+        self.assertEqual(received, [playing])
+        self.assertEqual(self.port.state.sounds, (playing,))
+        await self.notify("soundChanged", {"id": "bell", "progress": 0.6})
+        await self.notify("soundChanged", {"id": "bell", "categoryId": None})
+        updated = self.port.state.sounds[0]
+        self.assertIsNone(updated.category_id)
+        self.assertEqual(updated.progress, 0.6)
+        self.assertTrue(updated.is_playing)
+        self.assertEqual(before.sounds[0].category_id, "fx")
+        await self.notify("soundChanged", {"id": "bell", "isPlaying": False})
+        self.assertIsNone(self.port.state.sounds[0].progress)
+        await self.notify("soundsChanged", {"sounds": []})
+        await self.notify("soundCategoriesChanged", {"categories": []})
+        await self.notify("windowModeChanged", {"windowMode": "compacted"})
+        self.assertEqual(self.port.state.sounds, ())
+        self.assertEqual(self.port.state.sound_categories, ())
+        self.assertEqual(self.port.state.window_mode, WindowMode("compacted"))
+
+    async def test_remote_patches_only_update_matching_nested_items(self) -> None:
+        await self.connect()
+        self.messaging.call.return_value = {
+            "remoteMixers": [
+                {"id": "a", "name": "A", "channels": [], "mixes": []},
+                {
+                    "id": "b",
+                    "name": "B",
+                    "channels": [{"id": "remote:b:mic", "name": "Mic"}],
+                    "mixes": [{"id": "remote:b:mix", "name": "Stream"}],
+                },
+            ]
+        }
+        mixers = await self.port.call("getRemoteMixers")
+        mixers[1].channels.clear()
+        received: list[WaveLinkEvent] = []
+        self.port.on_typed("channelChanged", received.append)
+        await self.notify("channelChanged", {"id": "remote:b:mic", "level": 0.6})
+        await self.notify("mixChanged", {"id": "remote:b:mix", "isMuted": True})
+        await self.notify("mixChanged", {"id": "remote:b:unknown"})
+        channel = Channel("remote:b:mic", name="Mic", level=0.6)
+        mix = Mix("remote:b:mix", name="Stream", is_muted=True)
+        self.assertEqual(received, [channel])
+        self.assertEqual(
+            self.port.state.remote_mixers,
+            (
+                RemoteMixer("a", "A", channels=[], mixes=[]),
+                RemoteMixer("b", "B", channels=[channel], mixes=[mix]),
+            ),
+        )
+        await self.notify("remoteMixersChanged", {"remoteMixers": []})
+        await self.notify("channelChanged", {"id": "remote:b:mic"})
+        self.assertEqual(self.port.state.remote_mixers, ())
+        self.assertEqual(self.port.state.channels, ())
+        self.assertEqual(self.port.state.mixes, ())
+
     async def test_dynamic_methods_do_not_write_notification_state(self) -> None:
         await self.connect()
         self.messaging.call.return_value = ["unknown"]
@@ -462,6 +554,92 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeStopped):
                 await self.port.call("getChannels")
             self.assertEqual(self.port.state, StateSnapshot())
+
+    async def test_revision_three_uses_current_request_shapes(self) -> None:
+        self.runtime.start()
+        self.sessions.put_nowait(
+            Connected(1, "local", {"appID": "EWL", "interfaceRevision": 3})
+        )
+        await self.port.wait_until_ready(timeout=1)
+        main = MainOutput("dev", "phones")
+        output = OutputDeviceUpdate("dev", [OutputUpdate("phones", level=0.4)])
+        old_mix = ChannelMixUpdate(mix_id="remote:pc:mix", level=0.5)
+        channel = ChannelUpdate("remote:pc:mic", mixes=[old_mix])
+        for method, params, expected in (
+            ("setOutputDevice", main, SetOutputDeviceParams(main_output=main)),
+            ("setOutputDevice", output, SetOutputDeviceParams(output_device=output)),
+            (
+                "setChannel",
+                channel,
+                ChannelUpdate(
+                    "remote:pc:mic",
+                    mixes=[ChannelMixUpdate(id="remote:pc:mix", level=0.5)],
+                ),
+            ),
+        ):
+            self.messaging.call.return_value = expected.to_dict()
+            self.assertEqual(
+                await self.port.call(DynamicMethod(method), params), expected
+            )
+            self.messaging.call.assert_awaited_with(
+                method, expected.to_dict(), timeout=None, expected_connection_id=1
+            )
+        self.assertIsNone(old_mix.id)
+        self.assertEqual(old_mix.mix_id, "remote:pc:mix")
+        self.messaging.call.reset_mock()
+        for method, invalid, key in (
+            (
+                "setChannel",
+                ChannelUpdate("mic", effects=[EffectUpdate("fx")]),
+                "isEnabled",
+            ),
+            (
+                "setInputDevice",
+                InputDeviceUpdate(
+                    "dev", [InputUpdate("mic", dsp_effects=[EffectUpdate("fx")])]
+                ),
+                "isEnabled",
+            ),
+            ("setOutputDevice", OutputDeviceUpdate("dev"), "outputs"),
+        ):
+            with (
+                self.subTest(method=method),
+                self.assertRaisesRegex(ContractError, f"{method} params.*{key}"),
+            ):
+                await self.port.call(DynamicMethod(method), invalid)
+        self.messaging.call.assert_not_awaited()
+
+    async def test_revision_three_channel_meter_is_independent_of_per_mix_meters(
+        self,
+    ) -> None:
+        self.runtime.start()
+        probe: JsonValue = {"appID": "EWL", "interfaceRevision": "3"}
+        self.sessions.put_nowait(Connected(1, "local", probe))
+        await self.port.wait_until_ready(timeout=1)
+        per_mix = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription(
+                "channel", "remote:pc:mic", True, "remote:pc:mix"
+            )
+        )
+        master = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription(
+                "channel", "remote:pc:mic", False
+            )
+        )
+        for update in (per_mix, master):
+            self.messaging.call.return_value = update.to_dict()
+            await self.port.call("setSubscription", update)
+        self.messaging.call.reset_mock()
+        self.messaging.call.return_value = per_mix.to_dict()
+        self.sessions.put_nowait(Disconnected(1, "gone", 0))
+        self.sessions.put_nowait(Connected(2, "local", probe))
+        async with asyncio.timeout(1):
+            while self.port.connection_id != 2:
+                await asyncio.sleep(0)
+            await self.port.wait_until_ready()
+        self.messaging.call.assert_awaited_once_with(
+            "setSubscription", per_mix.to_dict(), timeout=None, expected_connection_id=2
+        )
 
     async def test_restore_only_confirmed_subscriptions_and_plugin_snapshot(
         self,
@@ -785,6 +963,37 @@ class RuntimeMessagingTests(unittest.IsolatedAsyncioTestCase):
                 self.port.state.channels,
                 (Channel("game"), Channel("mic", name="Mic", level=0.8)),
             )
+
+    async def test_pending_reads_replay_remote_and_local_patches_separately(
+        self,
+    ) -> None:
+        processed = asyncio.Event()
+        self.port.on("channelChanged", lambda _: processed.set())
+        async with asyncio.timeout(2):
+            read = asyncio.create_task(self.port.call("getRemoteMixers"))
+            request = await self.outgoing.get()
+            local = asyncio.create_task(self.port.call("getChannels"))
+            local_request = await self.outgoing.get()
+            local_reply = Response(1, local_request.request_id, {"channels": []})
+            mixer = RemoteMixer("a", "A", channels=[Channel("remote:a:mic")], mixes=[])
+            response = Response(
+                1, request.request_id, {"remoteMixers": [mixer.to_dict()]}
+            )
+            await self.notifications.put(
+                Notification(1, "channelChanged", {"id": "remote:a:mic", "level": 0.8})
+            )
+            await processed.wait()
+            processed.clear()
+            await self.notifications.put(
+                Notification(1, "channelChanged", {"id": "mic", "level": 0.3})
+            )
+            await processed.wait()
+            self.incoming.put_nowait(local_reply)
+            self.incoming.put_nowait(response)
+            self.assertEqual(await local, [])
+            self.assertEqual(await read, [mixer])
+            self.assertEqual(self.port.state.remote_mixers[0].channels[0].level, 0.8)
+            self.assertEqual(self.port.state.channels, (Channel("mic", level=0.3),))
 
     async def test_reverse_confirmations_restore_last_success_per_setting(self) -> None:
         async with asyncio.timeout(2):

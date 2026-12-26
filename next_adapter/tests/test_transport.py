@@ -194,6 +194,43 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_get_sounds_with_artwork_exceeding_one_mib(self) -> None:
+        image: JsonValue = {"imgData": "A" * (64 * 1024), "isUserImage": True}
+        result: JsonValue = {
+            "sounds": [
+                {
+                    "id": str(i),
+                    "friendlyName": "Bell",
+                    "isPlaying": False,
+                    "categoryId": None,
+                    "image": image,
+                }
+                for i in range(16)
+            ]
+        }
+
+        async def handler(socket: ServerConnection) -> None:
+            await socket.recv()
+            await socket.send(
+                '{"jsonrpc":"2.0","id":0,"result":{"appID":"EWL","interfaceRevision":3}}'
+            )
+            request = json.loads(await socket.recv())
+            await socket.send(
+                json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result})
+            )
+
+        async with websockets.serve(handler, "127.0.0.1", 0) as server:
+            address = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            ports = self.start(
+                Transport(lambda: [address], WAVE_LINK_PROBE, auto_reconnect=False)
+            )
+            self.assertIsInstance(await receive(ports.session_events), Connected)
+            await ports.outgoing.put(Request(1, 1, "getSounds"))
+            event = await receive(ports.session_events)
+            assert isinstance(event, Disconnected)
+            self.assertEqual(event.incoming_count, 1, event.reason)
+            self.assertEqual(await receive(ports.incoming), Response(1, 1, result))
+
     async def test_ports_are_one_way_and_wrong_service_only_gets_probe(self) -> None:
         wrong = FakeWaveLinkSocket(ignored_methods={"getApplicationInfo"})
         good = FakeWaveLinkSocket()

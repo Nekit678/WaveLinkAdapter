@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from itertools import count
-from typing import TypeVar, cast
+from typing import TypeGuard, TypeVar, cast
 
 from wavelink_adapter.models import (
     ApplicationInfo,
@@ -23,7 +23,15 @@ from wavelink_adapter.models import (
     OutputDevices,
 )
 
-from ..protocol import JsonValue, MethodResult, WaveLinkEvent
+from ..protocol import (
+    JsonValue,
+    MethodResult,
+    RemoteMixer,
+    Sound,
+    SoundCategory,
+    WaveLinkEvent,
+    WindowMode,
+)
 
 T = TypeVar("T", bound=IdentifiedObject)
 
@@ -37,9 +45,14 @@ _READ_FOR_EVENT = {
     "inputDeviceChanged": "getInputDevices",
     "outputDevicesChanged": "getOutputDevices",
     "outputDeviceChanged": "getOutputDevices",
+    "remoteMixersChanged": "getRemoteMixers",
+    "soundsChanged": "getSounds",
+    "soundChanged": "getSounds",
+    "soundCategoriesChanged": "getSoundCategories",
+    "windowModeChanged": "getWindowMode",
 }
 CACHED_READS = frozenset((*_READ_FOR_EVENT.values(), "getApplicationInfo"))
-Partial = Channel | Mix | InputDevice | OutputDevice
+Partial = Channel | Mix | InputDevice | OutputDevice | Sound
 
 
 @dataclass(slots=True)
@@ -73,6 +86,10 @@ class StateSnapshot:
     main_output: MainOutput | None = None
     focused_app: FocusedAppChanged | None = None
     level_meters: LevelMeterChanged | None = None
+    remote_mixers: tuple[RemoteMixer, ...] = ()
+    sounds: tuple[Sound, ...] = ()
+    sound_categories: tuple[SoundCategory, ...] = ()
+    window_mode: WindowMode | None = None
 
 
 def _merge(existing: T, update: T) -> T:
@@ -96,13 +113,29 @@ def _merge(existing: T, update: T) -> T:
     return merged
 
 
-def _upsert(current: tuple[T, ...], update: T) -> tuple[tuple[T, ...], T]:
+def _upsert(
+    current: tuple[T, ...], update: T, merge: Callable[[T, T], T] = _merge
+) -> tuple[tuple[T, ...], T]:
     for index, item in enumerate(current):
         if item.id == update.id:
-            merged = _merge(item, update)
+            merged = merge(item, update)
             return current[:index] + (merged,) + current[index + 1 :], merged
     item = deepcopy(update)
     return current + (item,), item
+
+
+def _is_remote(event: WaveLinkEvent) -> TypeGuard[Channel | Mix]:
+    return isinstance(event, (Channel, Mix)) and event.id.startswith("remote:")
+
+
+def _patch_remote(collections: Iterator[list[T]], event: T) -> T:
+    """Only a remote mixer snapshot establishes which mixer owns an item."""
+    for items in collections:
+        for index, item in enumerate(items):
+            if item.id == event.id:
+                items[index] = _merge(item, event)
+                return deepcopy(items[index])
+    return event
 
 
 class State:
@@ -115,6 +148,11 @@ class State:
 
     def snapshot(self) -> StateSnapshot:
         return deepcopy(self._data)
+
+    @property
+    def revision_three(self) -> bool:
+        info = self._data.application_info
+        return info is not None and info.interface_revision in (3, "3")
 
     @contextmanager
     def pending_read(self, method: str) -> Iterator[int]:
@@ -161,6 +199,19 @@ class State:
         elif method == "getInputDevices":
             devices = cast(list[InputDevice], value)
             self._data = replace(self._data, input_devices=tuple(deepcopy(devices)))
+        elif method == "getRemoteMixers":
+            mixers = cast(list[RemoteMixer], value)
+            self._data = replace(self._data, remote_mixers=tuple(deepcopy(mixers)))
+        elif method == "getSounds":
+            sounds = cast(list[Sound], value)
+            self._data = replace(self._data, sounds=tuple(deepcopy(sounds)))
+        elif method == "getSoundCategories":
+            categories = cast(list[SoundCategory], value)
+            self._data = replace(
+                self._data, sound_categories=tuple(deepcopy(categories))
+            )
+        elif isinstance(value, WindowMode):
+            self._data = replace(self._data, window_mode=deepcopy(value))
         elif isinstance(value, OutputDevices):
             self._data = replace(
                 self._data,
@@ -174,13 +225,13 @@ class State:
         self, method: str, event: WaveLinkEvent, received_at_ns: int
     ) -> WaveLinkEvent:
         """Commit a notification and return the value for typed handlers."""
-        read = _READ_FOR_EVENT.get(method)
+        read = "getRemoteMixers" if _is_remote(event) else _READ_FOR_EVENT.get(method)
         if read is not None:
             history = self._reads[read]
             if received_at_ns < history.snapshot_ns:
                 # Still deliver the historical event to its subscribers.
                 return event
-            if isinstance(event, (Channel, Mix, InputDevice, OutputDevice)):
+            if isinstance(event, Partial):
                 history.remember(received_at_ns, event)
                 return self._apply_patch(event)
             history.snapshot_ns = received_at_ns
@@ -193,6 +244,15 @@ class State:
         return event
 
     def _apply_patch(self, event: Partial) -> Partial:
+        if _is_remote(event):
+            mixers = self._data.remote_mixers
+            if isinstance(event, Channel):
+                return _patch_remote((m.channels for m in mixers), event)
+            return _patch_remote((m.mixes for m in mixers), event)
+        if isinstance(event, Sound):
+            sounds, sound = _upsert(self._data.sounds, event, Sound.merged_with)
+            self._data = replace(self._data, sounds=sounds)
+            return deepcopy(sound)
         if isinstance(event, Channel):
             channels, channel = _upsert(self._data.channels, event)
             self._data = replace(self._data, channels=channels)

@@ -16,6 +16,25 @@ Use the installed project's models with a connected port, for example::
 
 Use DynamicMethod(name) for a name supplied at runtime. Registered methods still
 validate their payloads. Unknown methods and notifications keep their JSON values.
+
+The registry covers the Windows Wave Link 3.5.0.5259 interface (revision 3).
+With a ready Runtime port, read Soundboard, Wave Cast and the window layout::
+
+    sounds = await port.call("getSounds")
+    categories = await port.call("getSoundCategories")
+    mixers = await port.call("getRemoteMixers")
+    mode = await port.call("getWindowMode")
+
+Use TriggerSoundParams, TriggerRandomSoundParams and WindowMode for triggerSound,
+triggerRandomSound and setWindowMode. Only triggerRandomSound returns a sound ID.
+Use remote channel and mix IDs unchanged in setChannel, setMix and setSubscription.
+Runtime keeps remote changes separate from local channels and mixes.
+
+For revision 3, Runtime wraps direct setOutputDevice updates and converts
+setChannel mixId references to id. When calling Protocol directly, supply
+SetOutputDeviceParams and ChannelMixUpdate(id=...) from wavelink_adapter.models.
+The installed client's device models retain gain.unit, micPcMix.stepSize and
+output.supportsMute in the corresponding model's extra dictionary.
 """
 
 from ..messaging import (
@@ -44,12 +63,26 @@ from .layer import (
     ProtocolPort,
     WaveLinkCalls,
     application_info_from_probe,
+    prepare_revision_three_call,
+)
+from .models import (
+    CommandResult,
+    RemoteMixer,
+    Sound,
+    SoundCategory,
+    SoundImage,
+    TriggerRandomSoundParams,
+    TriggerRandomSoundResult,
+    TriggerSoundParams,
+    WindowMode,
+    WindowModeSettings,
 )
 
 __all__ = [
     "METHOD_REGISTRY",
     "NOTIFICATION_REGISTRY",
     "AddToChannelParams",
+    "CommandResult",
     "Connected",
     "ConnectionFailed",
     "ContractError",
@@ -62,10 +95,20 @@ __all__ = [
     "Protocol",
     "ProtocolNotification",
     "ProtocolPort",
+    "RemoteMixer",
     "ResponseInfo",
     "SessionEvent",
     "SetPluginInfoParams",
+    "Sound",
+    "SoundCategory",
+    "SoundImage",
+    "TriggerRandomSoundParams",
+    "TriggerRandomSoundResult",
+    "TriggerSoundParams",
     "WaveLinkCalls",
     "WaveLinkEvent",
+    "WindowMode",
+    "WindowModeSettings",
     "application_info_from_probe",
+    "prepare_revision_three_call",
 ]

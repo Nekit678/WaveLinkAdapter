@@ -40,6 +40,17 @@ from .contracts import (
     SetPluginInfoParams,
     WaveLinkEvent,
     decode_notification,
+    revision_three_params,
+)
+from .models import (
+    CommandResult,
+    RemoteMixer,
+    Sound,
+    SoundCategory,
+    TriggerRandomSoundParams,
+    TriggerRandomSoundResult,
+    TriggerSoundParams,
+    WindowMode,
 )
 
 
@@ -134,6 +145,83 @@ class WaveLinkCalls(TypingProtocol):
         expected_connection_id: int | None = None,
         response_info: ResponseInfo | None = None,
     ) -> OutputDevices: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["getRemoteMixers"],
+        params: None = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> list[RemoteMixer]: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["getSounds"],
+        params: None = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> list[Sound]: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["getSoundCategories"],
+        params: None = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> list[SoundCategory]: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["getWindowMode"],
+        params: None = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> WindowMode: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["triggerSound"],
+        params: TriggerSoundParams,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> CommandResult: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["triggerRandomSound"],
+        params: TriggerRandomSoundParams,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> TriggerRandomSoundResult: ...
+
+    @overload
+    async def call(
+        self,
+        method: Literal["setWindowMode"],
+        params: WindowMode,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
+    ) -> CommandResult: ...
 
     @overload
     async def call(
@@ -255,6 +343,16 @@ def application_info_from_probe(connection: Connected) -> ApplicationInfo:
     info = _decode_result(GET_APPLICATION_INFO, connection.result, None)
     assert isinstance(info, ApplicationInfo)
     return info
+
+
+def prepare_revision_three_call(
+    method: str, params: JsonModel | JsonValue
+) -> JsonModel | JsonValue:
+    """Prepare an update for a revision 3 session without changing caller data."""
+    try:
+        return revision_three_params(method, params)
+    except (WaveLinkSchemaError, OverflowError, RecursionError) as exc:
+        raise ContractError(method, "params", str(exc)) from exc
 
 
 @dataclass(frozen=True)

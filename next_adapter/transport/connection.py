@@ -224,6 +224,8 @@ class Transport:
                 socket = await websockets.connect(
                     address,
                     origin=Origin("streamdeck://"),
+                    # getSounds includes all base64 artwork in a single message.
+                    max_size=8 * 1024 * 1024,
                     ping_interval=20,
                     ping_timeout=20,
                     open_timeout=self._open_timeout,

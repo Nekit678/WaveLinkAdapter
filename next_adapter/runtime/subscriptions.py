@@ -41,7 +41,11 @@ class Subscriptions:
                 self._confirmed.clear()
 
     def remember(
-        self, params: SetPluginInfoParams | SubscriptionUpdate, order: int
+        self,
+        params: SetPluginInfoParams | SubscriptionUpdate,
+        order: int,
+        *,
+        revision_three: bool,
     ) -> None:
         """Use submission order per setting, even when replies arrive in reverse."""
         if isinstance(params, SetPluginInfoParams):
@@ -58,11 +62,17 @@ class Subscriptions:
         meter = params.level_meter_changed
         if meter is None:
             return
-        key = (meter.type, meter.id, meter.sub_id)
+        sub_id = meter.sub_id
+        if revision_three and (
+            meter.type == "mix"
+            or (meter.type == "channel" and not (sub_id or "").strip())
+        ):
+            sub_id = None
+        key = (meter.type, meter.id, sub_id)
         target = (meter.type, meter.id)
         if order <= self._confirmed.get(target, 0):
             return
-        if not meter.is_enabled and meter.sub_id is None:
+        if not revision_three and not meter.is_enabled and meter.sub_id is None:
             # A whole-target removal must preserve later named subscriptions.
             self._confirmed[target] = order
             for saved in tuple(self._meters):

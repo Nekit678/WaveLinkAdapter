@@ -28,6 +28,7 @@ from ..protocol import (
     WaveLinkCalls,
     WaveLinkEvent,
     application_info_from_probe,
+    prepare_revision_three_call,
 )
 from .events import EventDispatcher, EventHandler, TypedEventHandler
 from .state import CACHED_READS, State, StateSnapshot
@@ -283,6 +284,8 @@ class Runtime:
                     f"active connection is {connection_id}"
                 )
 
+        if self._state.revision_three:
+            params = prepare_revision_three_call(method, params)
         # Save exactly what was sent, even if the caller mutates it during the RPC.
         if isinstance(params, (SetPluginInfoParams, SubscriptionUpdate)):
             params = deepcopy(params)
@@ -339,7 +342,9 @@ class Runtime:
             with self._subscriptions.pending_change() as order:
                 result = await call
                 if connection_id == self._connection_id:
-                    self._subscriptions.remember(params, order)
+                    self._subscriptions.remember(
+                        params, order, revision_three=self._state.revision_three
+                    )
                 return result
         return await call
 

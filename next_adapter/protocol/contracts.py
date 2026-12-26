@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final, TypeAlias, TypeVar
@@ -12,9 +12,12 @@ from wavelink_adapter.models import (
     Channel,
     ChannelUpdate,
     CreateProfileRequested,
+    EffectUpdate,
     FocusedAppChanged,
+    Input,
     InputDevice,
     InputDeviceUpdate,
+    InputUpdate,
     JsonModel,
     LevelMeterChanged,
     MainOutput,
@@ -31,10 +34,27 @@ from wavelink_adapter.models import (
 )
 
 from ..messaging import JsonValue
+from .models import (
+    CommandResult,
+    RemoteMixer,
+    Sound,
+    SoundCategory,
+    TriggerRandomSoundParams,
+    TriggerRandomSoundResult,
+    TriggerSoundParams,
+    WindowMode,
+)
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 ModelT = TypeVar("ModelT", bound=JsonModel)
-ModelList: TypeAlias = list[Channel] | list[InputDevice] | list[Mix]
+ModelList: TypeAlias = (
+    list[Channel]
+    | list[InputDevice]
+    | list[Mix]
+    | list[RemoteMixer]
+    | list[Sound]
+    | list[SoundCategory]
+)
 MethodResult: TypeAlias = JsonModel | ModelList
 WaveLinkEvent: TypeAlias = (
     Channel
@@ -45,6 +65,8 @@ WaveLinkEvent: TypeAlias = (
     | LevelMeterChanged
     | FocusedAppChanged
     | CreateProfileRequested
+    | Sound
+    | WindowMode
     | ModelList
 )
 NotificationDecoder: TypeAlias = Callable[[JsonObject], WaveLinkEvent]
@@ -73,7 +95,64 @@ def _object(value: JsonValue, path: str = "value") -> JsonObject:
     return value
 
 
-def _collection(key: str, model: type[ModelT]) -> Callable[[JsonObject], list[ModelT]]:
+def _check_input_metadata(
+    device: InputDevice | InputDeviceUpdate, path: str = ""
+) -> None:
+    # The published models retain these revision 3 fields in extra.
+    inputs: Sequence[Input | InputUpdate] | None = device.inputs
+    for index, item in enumerate(inputs or ()):
+        prefix = f"{path}inputs[{index}]"
+        if item.gain is not None:
+            unit = item.gain.extra.get("unit")
+            if unit is not None and not isinstance(unit, str):
+                raise WaveLinkSchemaError(f"{prefix}.gain.unit must be a string")
+        if item.mic_pc_mix is not None:
+            step = item.mic_pc_mix.extra.get("stepSize")
+            if step is not None and type(step) not in (int, float):
+                raise WaveLinkSchemaError(
+                    f"{prefix}.micPcMix.stepSize must be a number"
+                )
+
+
+def _check_output_metadata(device: OutputDevice, path: str) -> None:
+    for index, output in enumerate(device.outputs or ()):
+        supported = output.extra.get("supportsMute")
+        if supported is not None and not isinstance(supported, bool):
+            raise WaveLinkSchemaError(
+                f"{path}outputs[{index}].supportsMute must be a boolean"
+            )
+
+
+def _input_device(data: JsonObject) -> InputDevice:
+    device = InputDevice.from_dict(data)
+    _check_input_metadata(device)
+    return device
+
+
+def _output_device(data: JsonObject) -> OutputDevice:
+    device = OutputDevice.from_dict(data)
+    _check_output_metadata(device, "")
+    return device
+
+
+def _output_devices(data: JsonObject) -> OutputDevices:
+    result = OutputDevices.from_dict(data)
+    for index, device in enumerate(result.output_devices):
+        _check_output_metadata(device, f"outputDevices[{index}].")
+    return result
+
+
+def _focused_app(data: JsonObject) -> FocusedAppChanged:
+    event = FocusedAppChanged.from_dict(data)
+    if event.channel is not None:
+        # Revision 3 can include the complete channel behind the legacy ID.
+        Channel.from_dict(_object(data["channel"], "channel"), path="channel")
+    return event
+
+
+def _collection(
+    key: str, model: type[ModelT], check: Callable[[ModelT, str], None] | None = None
+) -> Callable[[JsonObject], list[ModelT]]:
     def decode(data: JsonObject) -> list[ModelT]:
         items = data.get(key)
         if not isinstance(items, list):
@@ -81,7 +160,10 @@ def _collection(key: str, model: type[ModelT]) -> Callable[[JsonObject], list[Mo
         result = []
         for index, item in enumerate(items):
             path = f"{key}[{index}]"
-            result.append(model.from_dict(_object(item, path), path=path))
+            entry = model.from_dict(_object(item, path), path=path)
+            if check is not None:
+                check(entry, f"{path}.")
+            result.append(entry)
         return result
 
     return decode
@@ -192,6 +274,45 @@ def _check_channel_assignment(params: JsonObject, result: JsonObject) -> None:
     _match(params.get("channelId"), result.get("id"), "id")
 
 
+def revision_three_params(
+    method: str, params: JsonModel | JsonValue
+) -> JsonModel | JsonValue:
+    """Translate legacy update shapes for a session that advertised revision 3."""
+    if method == "setOutputDevice":
+        if isinstance(params, MainOutput):
+            return SetOutputDeviceParams(main_output=params)
+        if isinstance(params, OutputDeviceUpdate):
+            params = SetOutputDeviceParams(output_device=params)
+        if isinstance(params, SetOutputDeviceParams):
+            device = params.to_dict().get("outputDevice")
+            if isinstance(device, dict) and not isinstance(device.get("outputs"), list):
+                raise WaveLinkSchemaError("missing required field outputDevice.outputs")
+    elif method == "setChannel" and isinstance(params, ChannelUpdate):
+        channel = ChannelUpdate.from_dict(params.to_dict())
+        for mix in channel.mixes or ():
+            if mix.mix_id is not None:
+                if mix.id is not None and mix.id != mix.mix_id:
+                    raise WaveLinkSchemaError("conflicting mixes.id and mixes.mixId")
+                mix.id, mix.mix_id = mix.mix_id, None
+        _check_effects(channel.effects, "effects")
+        return channel
+    elif method == "setInputDevice" and isinstance(params, InputDeviceUpdate):
+        update = InputDeviceUpdate.from_dict(params.to_dict())
+        for index, item in enumerate(update.inputs):
+            _check_effects(item.effects, f"inputs[{index}].effects")
+            _check_effects(item.dsp_effects, f"inputs[{index}].dspEffects")
+        return update
+    return params
+
+
+def _check_effects(effects: list[EffectUpdate] | None, path: str) -> None:
+    for index, effect in enumerate(effects or ()):
+        if effect.is_enabled is None:
+            raise WaveLinkSchemaError(
+                f"missing required field {path}[{index}].isEnabled"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class MethodContract:
     """A result decoder and the accepted request models, empty for null params."""
@@ -210,7 +331,9 @@ class MethodContract:
             if isinstance(params, model):
                 payload = params.to_dict()
                 # Extra fields can supply omitted optional keys, even in nested models.
-                model.from_dict(payload)
+                checked = model.from_dict(payload)
+                if isinstance(checked, InputDeviceUpdate):
+                    _check_input_metadata(checked)
                 return payload
         expected = " or ".join(model.__name__ for model in self.parameter_types)
         raise WaveLinkSchemaError(f"expected {expected}, got {type(params).__name__}")
@@ -219,6 +342,8 @@ class MethodContract:
         """Decode a successful result against the parameters sent for this call."""
         data = _object(result)
         model = self._decode(data)
+        if isinstance(model, InputDeviceUpdate):
+            _check_input_metadata(model)
         if self._check_result is not None:
             self._check_result(_object(params, "params"), data)
         return model
@@ -238,9 +363,23 @@ def validate_application(result: JsonValue) -> None:
         raise ValueError("Invalid interfaceRevision")
 
 
+def _check_sound(sound: Sound, path: str) -> None:
+    # Only soundChanged can be a patch. A full board always includes categoryId,
+    # even when the sound has no category.
+    if sound.friendly_name is None:
+        raise WaveLinkSchemaError(f"{path}friendlyName must be a string")
+    if not sound.has_category_id:
+        raise WaveLinkSchemaError(f"missing required field {path}categoryId")
+    if sound.is_playing is None:
+        raise WaveLinkSchemaError(f"{path}isPlaying must be a boolean")
+
+
 _channels = _collection("channels", Channel)
 _mixes = _collection("mixes", Mix)
-_input_devices = _collection("inputDevices", InputDevice)
+_input_devices = _collection("inputDevices", InputDevice, _check_input_metadata)
+_remote_mixers = _collection("remoteMixers", RemoteMixer)
+_sounds = _collection("sounds", Sound, _check_sound)
+_sound_categories = _collection("categories", SoundCategory)
 
 METHOD_REGISTRY: Mapping[str, MethodContract] = MappingProxyType(
     {
@@ -248,7 +387,16 @@ METHOD_REGISTRY: Mapping[str, MethodContract] = MappingProxyType(
         "getChannels": MethodContract(_channels),
         "getMixes": MethodContract(_mixes),
         "getInputDevices": MethodContract(_input_devices),
-        "getOutputDevices": MethodContract(OutputDevices.from_dict),
+        "getOutputDevices": MethodContract(_output_devices),
+        "getRemoteMixers": MethodContract(_remote_mixers),
+        "getSounds": MethodContract(_sounds),
+        "getSoundCategories": MethodContract(_sound_categories),
+        "getWindowMode": MethodContract(WindowMode.from_dict),
+        "triggerSound": MethodContract(CommandResult.from_dict, (TriggerSoundParams,)),
+        "triggerRandomSound": MethodContract(
+            TriggerRandomSoundResult.from_dict, (TriggerRandomSoundParams,)
+        ),
+        "setWindowMode": MethodContract(CommandResult.from_dict, (WindowMode,)),
         "setPluginInfo": MethodContract(
             PluginInfoResult.from_dict, (SetPluginInfoParams,)
         ),
@@ -280,11 +428,16 @@ NOTIFICATION_REGISTRY: Mapping[str, NotificationDecoder] = MappingProxyType(
         "mixesChanged": _mixes,
         "mixChanged": Mix.from_dict,
         "inputDevicesChanged": _input_devices,
-        "inputDeviceChanged": InputDevice.from_dict,
-        "outputDevicesChanged": OutputDevices.from_dict,
-        "outputDeviceChanged": OutputDevice.from_dict,
+        "inputDeviceChanged": _input_device,
+        "outputDevicesChanged": _output_devices,
+        "outputDeviceChanged": _output_device,
+        "remoteMixersChanged": _remote_mixers,
+        "soundsChanged": _sounds,
+        "soundChanged": Sound.from_dict,
+        "soundCategoriesChanged": _sound_categories,
+        "windowModeChanged": WindowMode.from_dict,
         "levelMeterChanged": LevelMeterChanged.from_dict,
-        "focusedAppChanged": FocusedAppChanged.from_dict,
+        "focusedAppChanged": _focused_app,
         "createProfileRequested": CreateProfileRequested.from_dict,
     }
 )

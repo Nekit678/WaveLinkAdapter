@@ -59,13 +59,23 @@ from next_adapter.messaging import (
 from next_adapter.protocol import (
     METHOD_REGISTRY,
     AddToChannelParams,
+    CommandResult,
     ContractError,
     DynamicMethod,
     Protocol,
     ProtocolNotification,
     ProtocolPort,
+    RemoteMixer,
     SetPluginInfoParams,
+    Sound,
+    SoundCategory,
+    SoundImage,
+    TriggerRandomSoundParams,
+    TriggerRandomSoundResult,
+    TriggerSoundParams,
     WaveLinkEvent,
+    WindowMode,
+    WindowModeSettings,
 )
 from next_adapter.transport import Incoming, Request, Response, TransportPorts
 
@@ -208,6 +218,10 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             ("setChannel", None),
             ("setChannel", {"id": "mic"}),
             ("setChannel", MixUpdate(id="mic")),
+            ("getSounds", {}),
+            ("triggerSound", {"id": "bell"}),
+            ("triggerRandomSound", TriggerSoundParams("bell")),
+            ("setWindowMode", None),
             ("setChannel", invalid),
             ("unregistered", ChannelUpdate(id="mic")),
         ]
@@ -236,6 +250,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             ("getChannels", None, {"channels": [1]}, r"channels\[0\]"),
             ("getChannels", None, {"channels": [{"id": False}]}, r"channels\[0\].id"),
             ("getOutputDevices", None, {"outputDevices": []}, "mainOutput"),
+            ("getSounds", None, {"sounds": [{"id": "bell"}]}, "friendlyName"),
+            ("getSoundCategories", None, {"categories": [{"id": "fx"}]}, "name"),
+            ("getRemoteMixers", None, {"remoteMixers": [False]}, r"remoteMixers\[0\]"),
+            ("getWindowMode", None, {"windowMode": "invalid"}, "windowMode"),
+            ("triggerSound", TriggerSoundParams("bell"), None, "object"),
+            ("triggerRandomSound", TriggerRandomSoundParams("all"), {}, "id"),
+            ("setWindowMode", WindowMode("fullSized"), True, "object"),
         ):
             self.port.call.return_value = result
             with (
@@ -387,6 +408,78 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 },
                 OutputDevices(MainOutput("dev", "out"), [OutputDevice(id="dev")]),
             ),
+            (
+                "getRemoteMixers",
+                "remoteMixersChanged",
+                {
+                    "remoteMixers": [
+                        {
+                            "id": "remote:studio",
+                            "name": "Studio",
+                            "channels": [
+                                {
+                                    "id": "remote:studio:mic",
+                                    "mixes": [{"id": "remote:studio:main"}],
+                                }
+                            ],
+                            "mixes": [{"id": "remote:studio:main"}],
+                        }
+                    ]
+                },
+                [
+                    RemoteMixer(
+                        "remote:studio",
+                        "Studio",
+                        channels=[
+                            Channel(
+                                "remote:studio:mic",
+                                mixes=[ChannelMix("remote:studio:main")],
+                            )
+                        ],
+                        mixes=[Mix("remote:studio:main")],
+                    )
+                ],
+            ),
+            (
+                "getSoundCategories",
+                "soundCategoriesChanged",
+                {"categories": [{"id": "fx", "name": "Effects"}]},
+                [SoundCategory("fx", "Effects")],
+            ),
+            (
+                "getSounds",
+                "soundsChanged",
+                {
+                    "sounds": [
+                        {
+                            "id": "bell",
+                            "friendlyName": "Bell",
+                            "categoryId": "fx",
+                            "image": {"imgData": "QUJD", "isUserImage": False},
+                            "isPlaying": True,
+                            "progress": 0.25,
+                            "future": [1],
+                        }
+                    ]
+                },
+                [
+                    Sound(
+                        "bell",
+                        "Bell",
+                        "fx",
+                        SoundImage("QUJD", False),
+                        True,
+                        0.25,
+                        extra={"future": [1]},
+                    )
+                ],
+            ),
+            (
+                "getWindowMode",
+                "windowModeChanged",
+                {"windowMode": "horizontalCompact", "settings": {"mixId": "main"}},
+                WindowMode("horizontalCompact", WindowModeSettings("main")),
+            ),
         )
         for method, event, data, expected in cases:
             with self.subTest(method=method):
@@ -399,6 +492,141 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     (await self.protocol.next_notification()).event, expected
                 )
+
+    async def test_sound_changes_distinguish_omitted_and_cleared_category(self) -> None:
+        patches: list[dict[str, JsonValue]] = [
+            {"id": "bell", "progress": 0},
+            {"id": "bell", "categoryId": None},
+        ]
+        for data in patches:
+            self.port.next_notification.return_value = Notification(
+                1, "soundChanged", data
+            )
+            sound = (await self.protocol.next_notification()).event
+            assert isinstance(sound, Sound)
+            self.assertEqual(sound.has_category_id, "categoryId" in data)
+            self.assertEqual(sound.to_dict(), data)
+
+    async def test_device_metadata_is_validated_and_round_trips(self) -> None:
+        device: dict[str, JsonValue] = {
+            "id": "dev",
+            "inputs": [
+                {
+                    "id": "mic",
+                    "gain": {"value": 0.8, "unit": "percent"},
+                    "micPcMix": {"value": 0.6, "stepSize": 0.1},
+                }
+            ],
+        }
+        self.port.call.return_value = {"inputDevices": [device]}
+        inputs = await self.protocol.call("getInputDevices")
+        self.assertEqual(inputs[0].to_dict(), device)
+        outputs: dict[str, JsonValue] = {
+            "mainOutput": {"outputDeviceId": "dev", "outputId": "phones"},
+            "outputDevices": [
+                {"id": "dev", "outputs": [{"id": "phones", "supportsMute": False}]}
+            ],
+        }
+        self.port.call.return_value = outputs
+        self.assertEqual(
+            (await self.protocol.call("getOutputDevices")).to_dict(), outputs
+        )
+        for field, event in (
+            (
+                "unit",
+                Notification(
+                    1,
+                    "inputDeviceChanged",
+                    {
+                        "id": "dev",
+                        "inputs": [{"id": "mic", "gain": {"value": 0, "unit": 1}}],
+                    },
+                ),
+            ),
+            (
+                "stepSize",
+                Notification(
+                    1,
+                    "inputDevicesChanged",
+                    {
+                        "inputDevices": [
+                            {
+                                "id": "dev",
+                                "inputs": [
+                                    {
+                                        "id": "mic",
+                                        "micPcMix": {"value": 0, "stepSize": True},
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                ),
+            ),
+            (
+                "supportsMute",
+                Notification(
+                    1,
+                    "outputDeviceChanged",
+                    {"id": "dev", "outputs": [{"id": "out", "supportsMute": 0}]},
+                ),
+            ),
+        ):
+            self.port.next_notification.return_value = event
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(ContractError, field),
+            ):
+                await self.protocol.next_notification()
+        update = InputDeviceUpdate(
+            "dev", [InputUpdate("mic", gain=LevelValue(1, extra={"unit": 3}))]
+        )
+        self.port.call.reset_mock()
+        with self.assertRaisesRegex(ContractError, "setInputDevice params.*unit"):
+            await self.protocol.call("setInputDevice", update)
+        self.port.call.assert_not_awaited()
+
+    async def test_soundboard_and_window_commands(self) -> None:
+        self.port.call.return_value = {}
+        result = await self.protocol.call("triggerSound", TriggerSoundParams("bell"))
+        assert_type(result, CommandResult)
+        self.assertEqual(result, CommandResult())
+        self.port.call.assert_awaited_with("triggerSound", {"id": "bell"}, timeout=None)
+        mode = WindowMode("compacted", WindowModeSettings("main"))
+        self.assertEqual(
+            await self.protocol.call("setWindowMode", mode), CommandResult()
+        )
+        self.port.call.assert_awaited_with(
+            "setWindowMode",
+            {"windowMode": "compacted", "settings": {"mixId": "main"}},
+            timeout=None,
+        )
+        self.port.call.return_value = {"id": "bell"}
+        category = "00000000-0000-0000-0000-000000000001"
+        for params, wire in (
+            (TriggerRandomSoundParams("all"), {"scope": "all"}),
+            (TriggerRandomSoundParams("uncategorized"), {"scope": "uncategorized"}),
+            (
+                TriggerRandomSoundParams("category", category),
+                {"scope": "category", "categoryId": category},
+            ),
+        ):
+            selected = await self.protocol.call("triggerRandomSound", params)
+            assert_type(selected, TriggerRandomSoundResult)
+            self.assertEqual(selected.id, "bell")
+            self.port.call.assert_awaited_with("triggerRandomSound", wire, timeout=None)
+
+    def test_soundboard_rejects_invalid_targets(self) -> None:
+        with self.assertRaisesRegex(WaveLinkSchemaError, "id"):
+            TriggerSoundParams(" ")
+        for payload in (
+            {"scope": "other"},
+            {"scope": "category"},
+            {"scope": "category", "categoryId": "not-a-guid"},
+            {"scope": "uncategorized", "categoryId": "fx"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(WaveLinkSchemaError):
+                TriggerRandomSoundParams.from_dict(payload)
 
     async def test_mix_input_and_output_updates_support_known_shapes(self) -> None:
         main_output = MainOutput(output_device_id="dev", output_id="")
@@ -572,6 +800,21 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             await self.protocol.next_notification()
         self.assertIs(caught.exception.notification, invalid)
         self.assertEqual((await self.protocol.next_notification()).event, [])
+
+    async def test_focused_app_accepts_and_validates_a_complete_channel(self) -> None:
+        data: dict[str, JsonValue] = {
+            "id": "app",
+            "channel": {"id": "music", "mixes": [{"id": "main", "level": 0.2}]},
+        }
+        self.port.next_notification.return_value = Notification(
+            1, "focusedAppChanged", data
+        )
+        event = (await self.protocol.next_notification()).event
+        assert isinstance(event, FocusedAppChanged)
+        self.assertEqual(event.to_dict(), data)
+        data["channel"] = {"id": "music", "mixes": [{"level": 0.3}]}
+        with self.assertRaisesRegex(ContractError, "focusedAppChanged.*ChannelMix"):
+            await self.protocol.next_notification()
 
     async def test_unregistered_calls_and_notifications_keep_raw_json(self) -> None:
         params: JsonValue = [True, {"nested": None}]
