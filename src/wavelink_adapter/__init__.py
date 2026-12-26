@@ -1,48 +1,34 @@
-"""Public interface for the WaveLinkAdapter library.
+"""Asynchronous client for the Elgato Wave Link local API.
 
-The package exposes the asynchronous :class:`WaveLinkClient`, typed response
-and update models, event callback types, connection state, and public
-exceptions from one stable import location.
-
-Typical usage::
+Run one client with Wave Link open::
 
     import asyncio
-    from wavelink_adapter import WaveLinkClient
+    from wavelink_adapter import WaveLinkAdapter
 
     async def main() -> None:
-        async with WaveLinkClient() as client:
-            for channel in await client.get_channels():
-                print(channel.id, channel.name)
+        async with WaveLinkAdapter() as api:
+            await api.wait_until_ready(timeout=10)
+            print(await api.get_channels())
 
     asyncio.run(main())
 
-Applications should prefer imports from ``wavelink_adapter``. The
-``wavelink_adapter.client`` and ``wavelink_adapter.models`` modules remain
-available when more focused API documentation or type discovery is useful.
+For manual lifecycle control, register handlers on ``adapter.api`` before
+``await adapter.start()`` and call ``await adapter.stop()`` in a finally block.
 """
 
-from .client import (
-    ConnectionState,
-    EventHandler,
-    TypedEventHandler,
-    WaveLinkClient,
-    WaveLinkDisconnectedError,
-    WaveLinkEvent,
-    WaveLinkProtocolError,
-    WaveLinkRpcError,
-    WaveLinkTimeoutError,
-    clamp01,
-)
-from .models import (
+from .api import (
+    AddToChannelParams,
     Application,
     ApplicationInfo,
     Channel,
     ChannelMix,
     ChannelMixUpdate,
     ChannelUpdate,
+    CommandResult,
     CreateProfileRequested,
     Effect,
     EffectUpdate,
+    EventHandler,
     FocusedAppChanged,
     FocusedAppChannel,
     FocusedAppSubscription,
@@ -61,6 +47,7 @@ from .models import (
     LevelValue,
     MainOutput,
     MeterEntry,
+    MethodResult,
     Mix,
     MixUpdate,
     Output,
@@ -71,19 +58,43 @@ from .models import (
     OutputDeviceUpdateResult,
     OutputUpdate,
     PluginInfoResult,
+    RemoteMixer,
+    RestorationResult,
+    SessionStatus,
     SetOutputDeviceParams,
+    SetPluginInfoParams,
+    Sound,
+    SoundCategory,
+    SoundImage,
+    StateSnapshot,
     SubscriptionUpdate,
+    TriggerRandomSoundParams,
+    TriggerRandomSoundResult,
+    TriggerSoundParams,
+    TypedEventHandler,
+    WaveLinkAPI,
+    WaveLinkDisconnectedError,
+    WaveLinkEvent,
+    WaveLinkProtocolError,
+    WaveLinkRpcError,
     WaveLinkSchemaError,
+    WaveLinkSendError,
+    WaveLinkTimeoutError,
+    WindowMode,
+    WindowModeSettings,
+    clamp01,
 )
+from .composition import WaveLinkAdapter
 
 __all__ = [
+    "AddToChannelParams",
     "Application",
     "ApplicationInfo",
     "Channel",
     "ChannelMix",
     "ChannelMixUpdate",
     "ChannelUpdate",
-    "ConnectionState",
+    "CommandResult",
     "CreateProfileRequested",
     "Effect",
     "EffectUpdate",
@@ -106,6 +117,7 @@ __all__ = [
     "LevelValue",
     "MainOutput",
     "MeterEntry",
+    "MethodResult",
     "Mix",
     "MixUpdate",
     "Output",
@@ -116,15 +128,30 @@ __all__ = [
     "OutputDeviceUpdateResult",
     "OutputUpdate",
     "PluginInfoResult",
+    "RemoteMixer",
+    "RestorationResult",
+    "SessionStatus",
     "SetOutputDeviceParams",
+    "SetPluginInfoParams",
+    "Sound",
+    "SoundCategory",
+    "SoundImage",
+    "StateSnapshot",
     "SubscriptionUpdate",
+    "TriggerRandomSoundParams",
+    "TriggerRandomSoundResult",
+    "TriggerSoundParams",
     "TypedEventHandler",
-    "WaveLinkClient",
+    "WaveLinkAPI",
+    "WaveLinkAdapter",
     "WaveLinkDisconnectedError",
     "WaveLinkEvent",
     "WaveLinkProtocolError",
     "WaveLinkRpcError",
     "WaveLinkSchemaError",
+    "WaveLinkSendError",
     "WaveLinkTimeoutError",
+    "WindowMode",
+    "WindowModeSettings",
     "clamp01",
 ]

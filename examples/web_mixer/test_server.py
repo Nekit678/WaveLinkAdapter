@@ -6,50 +6,81 @@ import unittest
 import urllib.error
 import urllib.request
 from typing import Any
+from unittest.mock import patch
 
 import websockets
+from websockets.asyncio.server import ServerConnection
+from websockets.typing import Origin
 
-from wavelink_adapter import ConnectionState, WaveLinkClient, WaveLinkRpcError
+from wavelink_adapter import WaveLinkAdapter
 from examples.web_mixer.server import WaveLinkWebSocketServer
 
 
-class FakeWaveLinkClient(WaveLinkClient):
-    def __init__(self) -> None:
-        super().__init__()
-        self.state = ConnectionState.CONNECTED
-        self.ws = object()  # type: ignore[assignment]
-        self.connected_port = 1884
-        self.calls: list[tuple[str, Any]] = []
-        self.was_closed = False
-
-    async def connect(self) -> None:
-        self.state = ConnectionState.CONNECTED
-        self.ws = object()  # type: ignore[assignment]
-
-    async def close(self) -> None:
-        self.was_closed = True
-        self.state = ConnectionState.DISCONNECTED
-        self.ws = None
-
-    async def call(
-        self, method: str, params: Any = None, *, timeout: float | None = None
-    ) -> Any:
-        self.calls.append((method, params))
-        if method == "fail":
-            raise WaveLinkRpcError(
-                "rejected", code=-32602, data={"field": "level"}
+class OfflineServerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_starts_before_wave_link_and_reports_unavailable_session(
+        self,
+    ) -> None:
+        with patch("examples.web_mixer.server.discover_addresses", return_value=[]):
+            server = WaveLinkWebSocketServer(wavelink_host="localhost", port=0)
+        self.addAsyncCleanup(server.close)
+        async with asyncio.timeout(2):
+            await server.start()
+            response = await server.process_message(
+                '[{"jsonrpc":"2.0","id":1,"method":"server.getStatus"},'
+                '{"jsonrpc":"2.0","id":2,"method":"getChannels"}]'
             )
-        return {"method": method, "params": params}
+            assert isinstance(response, list)
+            self.assertFalse(response[0]["result"]["connected"])
+            self.assertEqual(response[0]["result"]["waveLinkHost"], "localhost")
+            self.assertIsNone(response[0]["result"]["waveLinkPort"])
+            self.assertEqual(response[1]["error"]["code"], -32001)
+            await server.close()
+            self.assertEqual(server.api.session.phase, "stopped")
 
 
 class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self) -> None:
-        self.client = FakeWaveLinkClient()
-        self.server = WaveLinkWebSocketServer(self.client, port=0)
-        await self.server.start()
+    async def _wave_link(self, socket: ServerConnection) -> None:
+        self.upstream = socket
+        reads = {
+            "getApplicationInfo": {"appID": "EWL", "interfaceRevision": 3},
+            "getChannels": {"channels": [{"id": "music", "level": 0.4}]},
+            "getInputDevices": {"inputDevices": []},
+            "getOutputDevices": {
+                "mainOutput": {"outputDeviceId": "usb", "outputId": "headphones"},
+                "outputDevices": [{"id": "usb", "outputs": [{"id": "headphones"}]}],
+            },
+            "getMixes": {"mixes": [{"id": "monitor"}]},
+            "getSoundCategories": {"categories": []},
+        }
+        async for message in socket:
+            request = json.loads(message)
+            method, params = request["method"], request["params"]
+            self.calls.append((method, params))
+            response = {"jsonrpc": "2.0", "id": request["id"]}
+            if method == "fail":
+                response["error"] = {
+                    "code": -32602,
+                    "message": "rejected",
+                    "data": {"field": "level"},
+                }
+            else:
+                response["result"] = reads.get(method, params)
+            await socket.send(json.dumps(response))
 
-    async def asyncTearDown(self) -> None:
-        await self.server.close()
+    async def asyncSetUp(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        upstream = await self.enterAsyncContext(
+            websockets.serve(self._wave_link, "127.0.0.1", 0)
+        )
+        self.upstream_port = upstream.sockets[0].getsockname()[1]
+        adapter = WaveLinkAdapter(
+            addresses=lambda: [f"ws://127.0.0.1:{self.upstream_port}"],
+            reconnect_initial_delay=0.01,
+        )
+        self.server = WaveLinkWebSocketServer(adapter, port=0)
+        self.addAsyncCleanup(self.server.close)
+        await self.server.start()
+        await adapter.api.wait_until_ready(timeout=2)
 
     async def test_forwards_wave_link_rpc_and_preserves_id(self) -> None:
         response = await self.server.process_message(
@@ -68,16 +99,72 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
             {
                 "jsonrpc": "2.0",
                 "id": "web-1",
-                "result": {
-                    "method": "setChannel",
-                    "params": {"id": "music", "level": 0.4},
-                },
+                "result": {"id": "music", "level": 0.4},
             },
         )
         self.assertEqual(
-            self.client.calls,
-            [("setChannel", {"id": "music", "level": 0.4})],
+            self.calls,
+            [
+                ("getApplicationInfo", None),
+                ("setChannel", {"id": "music", "level": 0.4}),
+            ],
         )
+
+    async def test_handles_output_update_and_rejects_bad_params_locally(self) -> None:
+        direct = {"outputDeviceId": "usb", "outputId": "headphones"}
+        response = await self.server.process_message(
+            json.dumps(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "setOutputDevice",
+                        "params": direct,
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "setChannel",
+                        "params": {"level": "loud"},
+                    },
+                    {"jsonrpc": "2.0", "id": 3, "method": "setMix", "params": []},
+                ]
+            )
+        )
+        assert isinstance(response, list)
+        self.assertEqual(response[0]["result"], {"mainOutput": direct})
+        self.assertEqual(response[1]["error"]["code"], -32602)
+        self.assertEqual(response[2]["error"]["code"], -32602)
+        self.assertEqual(
+            self.calls,
+            [("getApplicationInfo", None), ("setOutputDevice", {"mainOutput": direct})],
+        )
+
+    async def test_refreshes_snapshot_and_preserves_wire_collections(self) -> None:
+        response = await self.server.process_message(
+            '{"jsonrpc":"2.0","id":1,"method":"server.refreshState"}'
+        )
+        assert isinstance(response, dict)
+        snapshot = response["result"]
+        self.assertEqual(snapshot["applicationInfo"]["interfaceRevision"], 3)
+        self.assertEqual(snapshot["channels"], [{"id": "music", "level": 0.4}])
+        self.assertEqual(snapshot["mixes"], [{"id": "monitor"}])
+        self.assertEqual(snapshot["mainOutput"]["outputId"], "headphones")
+        self.assertEqual(snapshot["outputDevices"][0]["id"], "usb")
+        self.assertEqual(snapshot["inputDevices"], [])
+        before = self.calls.copy()
+        state = await self.server.process_message(
+            '{"jsonrpc":"2.0","id":1,"method":"server.getState"}'
+        )
+        self.assertEqual(state, response)
+        self.assertEqual(self.calls, before)
+        results = await self.server.process_message(
+            '[{"jsonrpc":"2.0","id":2,"method":"getSoundCategories"},'
+            '{"jsonrpc":"2.0","id":3,"method":"extension","params":[1,2]}]'
+        )
+        assert isinstance(results, list)
+        self.assertEqual(results[0]["result"], {"categories": []})
+        self.assertEqual(results[1]["result"], [1, 2])
 
     async def test_supports_status_batch_notifications_and_errors(self) -> None:
         response = await self.server.process_message(
@@ -100,7 +187,8 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
 
         assert isinstance(response, list)
         self.assertTrue(response[0]["result"]["connected"])
-        self.assertEqual(response[0]["result"]["waveLinkPort"], 1884)
+        self.assertEqual(response[0]["result"]["waveLinkHost"], "127.0.0.1")
+        self.assertEqual(response[0]["result"]["waveLinkPort"], self.upstream_port)
         self.assertEqual(
             response[1],
             {
@@ -113,7 +201,7 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
         )
-        self.assertIn(("notificationOnly", {}), self.client.calls)
+        self.assertIn(("notificationOnly", {}), self.calls)
 
     async def test_reports_parse_and_unknown_server_method_errors(self) -> None:
         parse_error = await self.server.process_message("{")
@@ -121,36 +209,70 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
             '{"jsonrpc":"2.0","id":7,"method":"server.missing"}'
         )
 
-        self.assertEqual(parse_error["error"]["code"], -32700)  # type: ignore[index]
-        self.assertEqual(missing_method["error"]["code"], -32601)  # type: ignore[index]
+        assert isinstance(parse_error, dict)
+        assert isinstance(missing_method, dict)
+        self.assertEqual(parse_error["error"]["code"], -32700)
+        self.assertEqual(missing_method["error"]["code"], -32601)
 
     async def test_real_websocket_receives_welcome_response_and_event(self) -> None:
         port = self.server.bound_port
         self.assertIsNotNone(port)
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}", origin="http://localhost:3000"
+            f"ws://127.0.0.1:{port}", origin=Origin("http://localhost:3000")
         ) as socket:
             welcome = json.loads(await socket.recv())
             self.assertEqual(welcome["method"], "server.connectionChanged")
             self.assertTrue(welcome["params"]["connected"])
 
-            await socket.send(
-                '{"jsonrpc":"2.0","id":3,"method":"getChannels"}'
-            )
+            await socket.send('{"jsonrpc":"2.0","id":3,"method":"getChannels"}')
             response = json.loads(await socket.recv())
             self.assertEqual(response["id"], 3)
-            self.assertEqual(response["result"]["method"], "getChannels")
+            self.assertEqual(
+                response["result"], {"channels": [{"id": "music", "level": 0.4}]}
+            )
 
-            await self.client._dispatch_event("channelChanged", {"id": "music"})
+            await self.upstream.send(
+                '{"jsonrpc":"2.0","method":"channelChanged","params":{"id":"music"}}'
+            )
             event = json.loads(await asyncio.wait_for(socket.recv(), timeout=1))
             self.assertEqual(event["method"], "channelChanged")
             self.assertEqual(event["params"], {"id": "music"})
+
+    async def test_notifies_browser_after_restoring_subscriptions(self) -> None:
+        subscription = {"focusedAppChanged": {"isEnabled": True}}
+        async with (
+            asyncio.timeout(3),
+            websockets.connect(f"ws://127.0.0.1:{self.server.bound_port}") as socket,
+        ):
+            welcome = json.loads(await socket.recv())
+            self.assertTrue(welcome["params"]["connected"])
+            await socket.send(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "setSubscription",
+                        "params": subscription,
+                    }
+                )
+            )
+            self.assertEqual(json.loads(await socket.recv())["result"], subscription)
+            await self.upstream.close()
+            disconnected = json.loads(await socket.recv())
+            self.assertEqual(disconnected["method"], "server.connectionChanged")
+            self.assertFalse(disconnected["params"]["connected"])
+            while True:
+                transition = json.loads(await socket.recv())
+                self.assertEqual(transition["method"], "server.connectionChanged")
+                if transition["params"]["connected"]:
+                    break
+            self.assertEqual(self.calls.count(("setSubscription", subscription)), 2)
 
     async def test_accepts_private_network_browser_origin_for_tablets(self) -> None:
         port = self.server.bound_port
         self.assertIsNotNone(port)
         async with websockets.connect(
-            f"ws://127.0.0.1:{port}", origin="http://192.168.1.25:8765"
+            f"ws://127.0.0.1:{port}", origin=Origin("http://192.168.1.25:8765")
         ) as socket:
             welcome = json.loads(await socket.recv())
             self.assertEqual(welcome["method"], "server.connectionChanged")
@@ -170,7 +292,8 @@ class WaveLinkWebSocketServerTests(unittest.IsolatedAsyncioTestCase):
                         response.read(),
                     )
             except urllib.error.HTTPError as exc:
-                return exc.code, exc.headers.get_content_type(), exc.read()
+                with exc:
+                    return exc.code, exc.headers.get_content_type(), exc.read()
 
         index, script, missing = await asyncio.gather(
             asyncio.to_thread(fetch, "/"),

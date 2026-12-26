@@ -1,4 +1,4 @@
-"""Exercise the development adapter over a loopback Wave Link 3.5 WebSocket."""
+"""Exercise the adapter over a loopback Wave Link 3.5 WebSocket."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from typing import Any
 import websockets
 from websockets.asyncio.server import ServerConnection
 
-from next_adapter import WaveLinkAdapter
-from next_adapter.api import (
+from wavelink_adapter import WaveLinkAdapter
+from wavelink_adapter.api import (
     ApplicationInfo,
     Channel,
     ChannelUpdate,
@@ -47,7 +47,7 @@ from next_adapter.api import (
     WaveLinkEvent,
     WindowMode,
 )
-from next_adapter.protocol import METHOD_REGISTRY, NOTIFICATION_REGISTRY
+from wavelink_adapter.protocol import METHOD_REGISTRY, NOTIFICATION_REGISTRY
 
 INFO: JsonValue = {"appID": "EWL", "interfaceRevision": 3, "version": "3.5.0.5259"}
 APP = ApplicationInfo("EWL", 3, version="3.5.0.5259")

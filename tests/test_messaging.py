@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, patch
 import websockets
 from websockets.asyncio.server import ServerConnection
 
-from next_adapter import WaveLinkAdapter
-from next_adapter.api import RestorationResult, WaveLinkAPI
-from next_adapter.messaging import (
+from wavelink_adapter import WaveLinkAdapter
+from wavelink_adapter.api import RestorationResult, WaveLinkAPI
+from wavelink_adapter.messaging import (
     Connected,
     ConnectionFailed,
     Disconnected,
@@ -25,8 +25,8 @@ from next_adapter.messaging import (
     SendError,
     SessionEvent,
 )
-from next_adapter.tests.test_transport import ADDRESS, PausedSocket
-from next_adapter.transport import (
+from tests.test_transport import ADDRESS, PausedSocket
+from wavelink_adapter.transport import (
     Incoming,
     InvalidResponse,
     Probe,
@@ -37,7 +37,7 @@ from next_adapter.transport import (
     TransportPorts,
     TransportStopped,
 )
-from next_adapter.wave_link import WAVE_LINK_PROBE
+from wavelink_adapter.wave_link import WAVE_LINK_PROBE
 
 T = TypeVar("T")
 

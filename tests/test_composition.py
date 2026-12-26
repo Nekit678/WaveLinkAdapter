@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import websockets
 from websockets.asyncio.server import ServerConnection
 
-from next_adapter import WaveLinkAdapter
-from next_adapter.api import (
+from wavelink_adapter import WaveLinkAdapter
+from wavelink_adapter.api import (
     ApplicationInfo,
     Channel,
     RestorationResult,
@@ -21,14 +21,14 @@ from next_adapter.api import (
     WaveLinkDisconnectedError,
     WaveLinkTimeoutError,
 )
-from next_adapter.runtime import Runtime
-from next_adapter.tests.test_transport import (
+from wavelink_adapter.runtime import Runtime
+from tests.test_transport import (
     ADDRESS,
     OTHER,
     FakeWaveLinkSocket,
     pause_close,
 )
-from next_adapter.transport import Transport, TransportStopped
+from wavelink_adapter.transport import Transport, TransportStopped
 
 
 class CompositionTests(unittest.IsolatedAsyncioTestCase):
@@ -68,7 +68,8 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
                 addresses=lambda: [address], auto_reconnect=False
             ) as api:
                 assert_type(api, WaveLinkAPI)
-                await api.wait_until_ready(timeout=1)
+                session = await api.wait_until_ready(timeout=1)
+                self.assertEqual(session.address, address)
                 self.assertEqual(
                     api.snapshot.application_info, ApplicationInfo("EWL", 3)
                 )
@@ -77,6 +78,7 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(api.snapshot.channels, (channel,))
             await closed.wait()
             self.assertEqual(api.session.phase, "stopped")
+            self.assertIsNone(api.session.address)
             self.assertEqual(methods, ["getApplicationInfo", "getChannels"])
 
     async def test_nested_context_keeps_outer_session_after_inner_error(self) -> None:
@@ -104,7 +106,9 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         socket = FakeWaveLinkSocket(ignored_methods={"getChannels"})
         connect = AsyncMock(side_effect=[wrong, socket])
         with (
-            patch("next_adapter.wave_link._ws_info_paths", return_value=()) as paths,
+            patch(
+                "wavelink_adapter.wave_link._ws_info_paths", return_value=()
+            ) as paths,
             patch("websockets.connect", connect),
         ):
             adapter = WaveLinkAdapter(rpc_timeout=0.02)
@@ -139,11 +143,19 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
             ):
                 await api.wait_until_ready()
                 await api.set_plugin_info(["SD"])
-                self.assertEqual((await anext(sessions)).connection_id, 1)
+                initial = await anext(sessions)
+                self.assertEqual(initial.connection_id, 1)
+                self.assertEqual(initial.address, ADDRESS)
                 await first.remote_close()
-                self.assertEqual((await anext(sessions)).phase, "disconnected")
+                lost = await anext(sessions)
+                self.assertEqual(lost.phase, "disconnected")
+                self.assertIsNone(lost.address)
+                restoring = await anext(sessions)
+                self.assertEqual(restoring.phase, "restoring")
+                self.assertEqual(restoring.address, OTHER)
                 ready = await api.wait_until_ready()
                 self.assertEqual(ready.connection_id, 2)
+                self.assertEqual(ready.address, OTHER)
                 self.assertEqual(
                     ready.restoration, (RestorationResult("setPluginInfo"),)
                 )

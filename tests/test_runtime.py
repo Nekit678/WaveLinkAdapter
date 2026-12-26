@@ -6,8 +6,8 @@ from contextlib import aclosing
 from typing import assert_type
 from unittest.mock import AsyncMock, call
 
-from next_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
-from next_adapter.protocol import (
+from wavelink_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
+from wavelink_adapter.protocol import (
     Connected,
     ConnectionFailed,
     ContractError,
@@ -27,7 +27,7 @@ from next_adapter.protocol import (
     WaveLinkEvent,
     WindowMode,
 )
-from next_adapter.protocol.models import (
+from wavelink_adapter.protocol.models import (
     ApplicationInfo,
     Channel,
     ChannelMixUpdate,
@@ -51,8 +51,8 @@ from next_adapter.protocol.models import (
     SetOutputDeviceParams,
     SubscriptionUpdate,
 )
-from next_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, StateSnapshot
-from next_adapter.transport import Incoming, Request, Response, TransportPorts
+from wavelink_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, StateSnapshot
+from wavelink_adapter.transport import Incoming, Request, Response, TransportPorts
 
 
 def connected(connection_id: int) -> Connected:
@@ -364,7 +364,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.port.on_typed("channelChanged", typed.append)
         with self.assertRaises(ValueError):
             self.port.on_typed("custom", typed.append)
-        with self.assertLogs("next_adapter.runtime", "WARNING"):
+        with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
             await self.notify("channelChanged", {"id": 5})
         self.assertEqual(self.port.state.channels, ())
         await self.notify("custom", [True, None])
@@ -393,7 +393,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.port.on("mixChanged", cancel)
         self.port.on("mixChanged", handle)
         self.port.on("mixChanged", results.append)
-        with self.assertLogs("next_adapter.runtime", "ERROR") as errors:
+        with self.assertLogs("wavelink_adapter.runtime", "ERROR") as errors:
             self.notifications.put_nowait(Notification(1, "mixChanged", {"id": "mix"}))
             await asyncio.wait_for(stopped.wait(), timeout=1)
         self.assertEqual(len(errors.records), 2)
@@ -461,7 +461,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.port.on_typed("channelChanged", cancel)
         self.port.on_typed("channelChanged", received.append)
         self.port.on("channelChanged", received.append)
-        with self.assertLogs("next_adapter.runtime", "ERROR"):
+        with self.assertLogs("wavelink_adapter.runtime", "ERROR"):
             await self.notify("channelChanged", {"id": "one"})
         self.port.off_typed("channelChanged", cancel)
         await self.notify("channelChanged", {"id": "two"})
@@ -517,7 +517,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.notify("levelMeterChanged", {"channels": [{"id": "a"}]})
         self.assertEqual(await first, LevelMeterChanged(channels=[MeterEntry("a")]))
         await self.notify("levelMeterChanged", {"channels": [{"id": "b"}]})
-        with self.assertLogs("next_adapter.runtime", "WARNING"):
+        with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
             await self.notify("levelMeterChanged", {"channels": [{"id": "c"}]})
         self.assertEqual(
             await anext(stream), LevelMeterChanged(channels=[MeterEntry("b")])
@@ -526,7 +526,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.port.state.level_meters, LevelMeterChanged(channels=[MeterEntry("c")])
         )
         await stream.aclose()
-        with self.assertNoLogs("next_adapter.runtime", "WARNING"):
+        with self.assertNoLogs("wavelink_adapter.runtime", "WARNING"):
             await self.notify("levelMeterChanged", {})
             await self.notify("levelMeterChanged", {})
         await self.notify("focusedAppChanged", {"id": "app"})
@@ -757,7 +757,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             other.to_dict(),
         ]
         async with asyncio.timeout(2):
-            with self.assertLogs("next_adapter.runtime", "WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
                 self.sessions.put_nowait(Disconnected(1, "gone", 0))
                 self.sessions.put_nowait(connected(2))
                 while self.port.connection_id != 2:

@@ -46,8 +46,10 @@
 > владельцев.
 
 > [!IMPORTANT]
-> Клиент проверен с Elgato Wave Link `3.2.5.3731`, interface revision `2`.
-> Локальный API Wave Link может изменяться между версиями приложения.
+> В этой ветке `WaveLinkClient` из версии 0.1.1 заменён на `WaveLinkAdapter`
+> и `WaveLinkAPI`. Для примеров ниже установите пакет из исходников.
+> [Инструкция по миграции](docs/MIGRATION.ru.md) описывает несовместимые
+> изменения, включая ожидание готовности сессии и типизацию RPC.
 
 ## Содержание
 
@@ -73,6 +75,7 @@
 | ⚡ | Асинхронный JSON-RPC | Параллельные запросы, индивидуальные таймауты и корректное сопоставление ответов. |
 | 🔁 | Переподключение | Экспоненциальная задержка и восстановление подписок и метаданных плагина. |
 | 🎚️ | Управление микшером | Каналы, миксы, входы, выходы, mute, уровни, маршрутизация и эффекты. |
+| 🎛️ | Wave Link 3.5 | Микшеры Wave Cast, Soundboard и режимы окна в ревизии интерфейса 3. |
 | 📡 | События | Обычные и типизированные обработчики, а также асинхронные потоки событий. |
 | 🧩 | Типизированные модели | `dataclass`-схемы, проверка входных данных и сохранение неизвестных полей API. |
 | 📚 | Документация для IDE | Подробные docstring для каждого публичного класса, метода, результата и исключения. |
@@ -83,16 +86,17 @@
 
 ```mermaid
 flowchart LR
-    WL["Elgato Wave Link<br>Windows"] <-->|"WebSocket · JSON-RPC"| Core["WaveLinkClient<br>asyncio"]
-    Core --> Types["wavelink_adapter.models<br>dataclass-модели"]
+    WL["Elgato Wave Link<br>Windows"] <-->|"WebSocket · JSON-RPC"| Core["WaveLinkAdapter<br>asyncio"]
+    Core --> Types["wavelink_adapter.api<br>dataclass-модели"]
     Core --> App["Ваше приложение"]
     Core --> Gateway["WebSocket-шлюз"]
     Gateway --> Browser["Web Mixer<br>браузер / планшет"]
 ```
 
-Для коротких сценариев клиент удобно открывать через `async with`. В серверном
-приложении лучше создать один экземпляр `WaveLinkClient` и использовать его всё
-время работы процесса.
+Создайте один `WaveLinkAdapter` для управления подключением. До запуска и
+после переподключений `adapter.api` возвращает один и тот же `WaveLinkAPI`.
+Его можно передать нескольким задачам для чтения состояния, регистрации
+обработчиков и параллельной отправки команд.
 
 ## Требования
 
@@ -105,14 +109,9 @@ Python 3.11 требуется из-за использования `asyncio.tim
 
 ## Установка
 
-Установите выпущенную библиотеку из PyPI:
-
-```bash
-python -m pip install wavelink-adapter
-```
-
-Для разработки из исходников клонируйте репозиторий и создайте виртуальное
-окружение:
+В опубликованной версии `0.1.1` действует прежний API. Для работы с этой
+веткой клонируйте репозиторий, создайте виртуальное окружение и установите
+пакет из исходников.
 
 ```bash
 git clone https://github.com/Nekit678/WaveLinkAdapter.git
@@ -150,47 +149,50 @@ python -m pip install -e ".[dev]"
 ```python
 import asyncio
 
-from wavelink_adapter import WaveLinkClient
+from wavelink_adapter import WaveLinkAdapter
 
 
 async def main() -> None:
-    async with WaveLinkClient() as client:
-        info = await client.get_application_info()
+    async with WaveLinkAdapter() as api:
+        await api.wait_until_ready(timeout=10)
+        info = await api.get_application_info()
         print(f"Wave Link {info.version}")
 
-        for channel in await client.get_channels():
+        for channel in await api.get_channels():
             print(channel.id, channel.name, channel.is_muted)
 
 
 asyncio.run(main())
 ```
 
-Контекстный менеджер сам вызывает `connect()` при входе и `close()` при выходе,
-в том числе если внутри блока возникло исключение.
+При входе в блок адаптер запускает фоновые задачи и возвращает `WaveLinkAPI`.
+Перед первой командой дождитесь `wait_until_ready()`. При выходе из блока
+адаптер остановится, даже если команда завершилась ошибкой.
 
 ### Долгоживущий клиент
 
+При ручном запуске обработчики можно зарегистрировать через `adapter.api`
+до подключения. Один адаптер обслуживает все запросы приложения.
+
 ```python
-from wavelink_adapter import WaveLinkClient
+import asyncio
+
+from wavelink_adapter import WaveLinkAdapter
 
 
-client = WaveLinkClient(
-    host="127.0.0.1",
-    rpc_timeout=5.0,
-    auto_reconnect=True,
-)
-
-
-async def application_startup() -> None:
-    await client.connect()
-
-
-async def application_shutdown() -> None:
-    await client.close()
+async def serve(shutdown: asyncio.Event) -> None:
+    adapter = WaveLinkAdapter(rpc_timeout=5.0)
+    adapter.api.on_typed("channelChanged", print)
+    try:
+        api = await adapter.start()
+        await api.wait_until_ready(timeout=10)
+        print(await api.get_channels())
+        await shutdown.wait()
+    finally:
+        await adapter.stop()
 ```
 
-Не создавайте новое WebSocket-соединение для каждого HTTP-запроса: один клиент
-умеет безопасно обслуживать несколько одновременных RPC-вызовов.
+Для запуска после `stop()` создайте новый экземпляр адаптера.
 
 ## Web Mixer
 
@@ -254,66 +256,63 @@ python -m examples.web_mixer.server \
 
 ### Получение состояния
 
+Следующие фрагменты выполняются внутри готовой сессии из примера выше.
+Используйте идентификаторы, которые Wave Link вернул для вашей конфигурации.
+
 ```python
-async with WaveLinkClient() as client:
-    inputs = await client.get_input_devices()
-    outputs = await client.get_output_devices()
-    channels = await client.get_channels()
-    mixes = await client.get_mixes()
+inputs = await api.get_input_devices()
+outputs = await api.get_output_devices()
+channels = await api.get_channels()
+mixes = await api.get_mixes()
 
-    for channel in channels:
-        print("channel", channel.id, channel.name)
+for channel in channels:
+    print("channel", channel.id, channel.name)
 
-    for mix in mixes:
-        print("mix", mix.id, mix.name)
+for mix in mixes:
+    print("mix", mix.id, mix.name)
 ```
-
-Используйте идентификаторы, полученные от Wave Link: они зависят от текущей
-конфигурации устройств и микшера.
 
 ### Управление каналами и миксами
 
 ```python
-await client.set_channel_level(channel_id, 0.5)
-await client.set_channel_mute(channel_id, True)
-await client.set_channel_mix_level(channel_id, mix_id, 0.75)
-await client.set_channel_mix_mute(channel_id, mix_id, False)
-await client.set_channel_effect_enabled(channel_id, effect_id, True)
+await api.set_channel_level(channel_id, 0.5)
+await api.set_channel_mute(channel_id, True)
+await api.set_channel_mix_level(channel_id, mix_id, 0.75)
+await api.set_channel_mix_mute(channel_id, mix_id, False)
+await api.set_channel_effect_enabled(channel_id, effect_id, True)
 
-await client.set_mix_level(mix_id, 0.9)
-await client.set_mix_mute(mix_id, False)
+await api.set_mix_level(mix_id, 0.9)
+await api.set_mix_mute(mix_id, False)
 ```
 
 ### Управление входами и выходами
 
 ```python
-await client.set_input_mute(device_id, input_id, True)
-await client.set_input_gain(device_id, input_id, 0.65)
-await client.set_input_gain_lock(device_id, input_id, True)
-await client.set_input_mic_pc_mix(device_id, input_id, 0.5)
-await client.set_input_effect_enabled(device_id, input_id, effect_id, True)
+await api.set_input_mute(device_id, input_id, True)
+await api.set_input_gain(device_id, input_id, 0.65)
+await api.set_input_gain_lock(device_id, input_id, True)
+await api.set_input_mic_pc_mix(device_id, input_id, 0.5)
+await api.set_input_effect_enabled(device_id, input_id, effect_id, True)
 
-await client.set_output_level(output_device_id, output_id, 0.8)
-await client.set_output_mute(output_device_id, output_id, False)
-await client.set_output_mix(output_device_id, output_id, mix_id)
-await client.set_main_output(output_device_id, output_id)
+await api.set_output_level(output_device_id, output_id, 0.8)
+await api.set_output_mute(output_device_id, output_id, False)
+await api.set_output_mix(output_device_id, output_id, mix_id)
+await api.set_main_output(output_device_id, output_id)
 ```
 
-Уровни задаются числами от `0.0` до `1.0`. Методы быстрого доступа ограничивают
-значения этим диапазоном; `NaN`, бесконечность и `bool` отклоняются.
+Методы управления уровнями ограничивают числовые значения диапазоном
+от `0.0` до `1.0` и отклоняют `NaN`, бесконечность и `bool`.
 
 ### Типизированные модели
 
-Высокоуровневые методы возвращают `dataclass`-объекты из `wavelink_adapter`, а не
-исходные JSON-словари. Имена полей представлены в привычном `snake_case`:
+Именованные методы возвращают модели `dataclass` из `wavelink_adapter`.
+Поля доступны как атрибуты в формате `snake_case`.
 
 ```python
-channels = await client.get_channels()
-channel = channels[0]
-
-print(channel.id, channel.name, channel.is_muted)
-for mix in channel.mixes or []:
-    print(mix.identifier, mix.level)
+for channel in await api.get_channels():
+    print(channel.id, channel.name, channel.is_muted)
+    for mix in channel.mixes or []:
+        print(mix.identifier, mix.level)
 ```
 
 Каждая схема поддерживает преобразование в обе стороны:
@@ -331,34 +330,34 @@ print(update.to_dict())
 Неизвестные поля новой версии Wave Link сохраняются в `extra`, поэтому они не
 теряются при обратной сериализации.
 
-### Низкоуровневый RPC
+### Вызов RPC по имени
 
-Для метода без готовой обёртки используйте `call()`:
+Для известных методов `call()` проверяет те же контракты, что и именованные
+операции. Передайте модель параметров или опустите `params` при чтении.
+В результате вы получите модель или список моделей. Незарегистрированные
+методы принимают и возвращают обычные значения JSON.
 
 ```python
-result = await client.call("getChannels")
+from wavelink_adapter import ChannelUpdate
 
-result = await client.call(
-    "someMethod",
-    {"id": "target-id"},
-    timeout=2.0,
-)
+channels = await api.call("getChannels", timeout=2.0)
+result = await api.call("setChannel", ChannelUpdate(channel_id, is_muted=True))
 ```
-
-`call()` принимает и возвращает обычные JSON-значения и не проверяет контракт
-конкретного метода.
 
 ## События и состояние
 
 Обычный обработчик получает исходные параметры уведомления:
 
 ```python
-def on_focused_app(params: dict) -> None:
+from wavelink_adapter import JsonValue
+
+
+def log_focused_app(params: JsonValue) -> None:
     print("Focused application:", params)
 
 
-client.on("focusedAppChanged", on_focused_app)
-await client.subscribe_focused_app()
+api.on("focusedAppChanged", log_focused_app)
+await api.subscribe_focused_app()
 ```
 
 Для известных событий доступен типизированный вариант:
@@ -371,15 +370,16 @@ def on_focused_app(event: FocusedAppChanged) -> None:
     print(event.name)
 
 
-client.on_typed("focusedAppChanged", on_focused_app)
+api.on_typed("focusedAppChanged", on_focused_app)
+await api.subscribe_focused_app()
 ```
 
 Или асинхронный поток level meter:
 
 ```python
-await client.subscribe_level_meter("channel", channel_id)
+await api.subscribe_level_meter("channel", channel_id)
 
-async for meters in client.stream_level_meters(queue_size=64):
+async for meters in api.stream_level_meters(queue_size=64):
     for meter in meters.channels or []:
         print(meter.id, meter.level_left_percentage)
 ```
@@ -388,77 +388,73 @@ async for meters in client.stream_level_meters(queue_size=64):
 `stream_input_device_changes()`. Обработчики удаляются через `off()` и
 `off_typed()`.
 
-Последнее состояние сохраняется в свойствах `application_info`,
-`input_devices`, `output_devices`, `main_output`, `channels`, `mixes`,
-`level_meters` и `focused_app`.
+Закрытие потока снимает локальный обработчик. Чтобы отключить подписку
+на сервере, передайте тот же идентификатор и `enabled=False`. Метод
+`await api.subscribe_all_level_meters()` включает все локальные индикаторы.
+На смену активного приложения и индикаторы Wave Cast подпишитесь отдельно.
+
+`api.snapshot` возвращает независимую копию состояния текущей сессии без
+сетевого запроса. Кэш заполняется при чтении и получении уведомлений.
+Если нужен результат сразу после изменения, используйте ответ команды.
 
 ### Переподключение
 
-После потери уже установленного соединения клиент автоматически:
+По умолчанию адаптер повторяет попытки подключения, в том числе при первом
+запуске. При обрыве связи кэш очищается. Адаптер не отправляет повторно
+команды, которые уже выполнялись. До готовности сессии вызов команды
+завершается с `WaveLinkDisconnectedError`.
 
-1. повторяет подключение с экспоненциальной задержкой;
-2. восстанавливает последнее значение `set_plugin_info()`;
-3. повторно включает сохранённые подписки.
-
-RPC-запрос, выполнявшийся в момент обрыва, завершается
-`WaveLinkDisconnectedError` и не повторяется автоматически — это защищает от
-двойного выполнения изменяющих операций. Явный `close()` отключает реконнект.
+Поток `api.stream_sessions()` выдаёт текущий статус и последующие изменения.
+Когда новая сессия готова, заново запросите нужные коллекции. Проверьте
+в `status.failures`, удалось ли восстановить метаданные плагина и подписки.
+Локальные обработчики сохраняются между подключениями.
 
 ## Настройка клиента
 
+По умолчанию адаптер ищет порт в `ws-info.json` и проверяет порты 1884–1893.
+Для фиксированного адреса задайте функцию, которая возвращает список URL.
+Адаптер вызывает её при каждой попытке подключения.
+
 ```python
-client = WaveLinkClient(
-    host="127.0.0.1",
-    debug=False,
-    rpc_timeout=10.0,
-    open_timeout=3.0,
-    close_timeout=3.0,
-    event_queue_size=256,
-    auto_reconnect=True,
-    reconnect_initial_delay=0.5,
-    reconnect_max_delay=10.0,
-    reconnect_backoff=2.0,
-)
+from wavelink_adapter import WaveLinkAdapter
+
+adapter = WaveLinkAdapter(addresses=lambda: ["ws://127.0.0.1:1884"])
 ```
 
 | Параметр | По умолчанию | Назначение |
 |---|:---:|---|
-| `host` | `127.0.0.1` | Хост, на котором доступен Wave Link. |
-| `debug` | `False` | Журналирование исходящих и входящих сообщений. |
-| `rpc_timeout` | `10.0` | Таймаут RPC; `None` отключает его. |
-| `open_timeout` | `3.0` | Таймаут открытия одного соединения. |
-| `close_timeout` | `3.0` | Таймаут закрытия соединения. |
-| `event_queue_size` | `256` | Размер внутренней очереди событий. |
-| `auto_reconnect` | `True` | Переподключение после потери связи. |
-| `reconnect_initial_delay` | `0.5` | Начальная задержка реконнекта. |
-| `reconnect_max_delay` | `10.0` | Максимальная задержка реконнекта. |
-| `reconnect_backoff` | `2.0` | Множитель задержки между попытками. |
+| `addresses` | `discover_addresses` | Функция возвращает адреса WebSocket по приоритету. Адаптер проверяет каждый адрес. |
+| `rpc_timeout` | `10.0` | Таймаут RPC. Значение `None` отключает его. |
+| `open_timeout`, `close_timeout` | по `3.0` | Таймаут открытия и закрытия соединения. |
+| `probe_timeout`, `send_timeout` | по `10.0` | Таймаут проверки сервиса и отправки запроса. |
+| `queue_size` | `256` | Размер каждой очереди транспорта. Размер очереди потока событий задаётся отдельно. |
+| `auto_reconnect` | `True` | Повторять попытки при неудачном подключении и после потери связи. |
+| `reconnect_initial_delay` | `0.5` | Начальная задержка между попытками. |
+| `reconnect_max_delay` | `10.0` | Максимальная задержка при её удвоении. |
 
-Для просмотра WebSocket-обмена настройте стандартный `logging`:
-
-```python
-import logging
-
-logging.basicConfig(level=logging.DEBUG)
-client = WaveLinkClient(debug=True)
-```
+Все таймауты и задержки указаны в секундах. Для диагностики настройте
+логгер `wavelink_adapter` через стандартный модуль `logging`.
 
 ## Карта API
 
 | Категория | Методы |
 |---|---|
-| Соединение | `connect`, `close`, `wait_until_connected`, `discover_ports` |
-| Чтение | `get_application_info`, `get_input_devices`, `get_output_devices`, `get_channels`, `get_mixes` |
+| Адаптер | `start`, `stop`, `api` |
+| Сессия | `wait_until_ready`, `is_ready`, `session`, `stream_sessions`, `snapshot` |
+| Чтение | `get_application_info`, `get_input_devices`, `get_output_devices`, `get_channels`, `get_mixes`, `get_remote_mixers` |
+| Soundboard | `get_sounds`, `get_sound_categories`, `trigger_sound`, `trigger_random_sound` |
+| Окно | `get_window_mode`, `set_window_mode` |
 | Входы | `set_input_device`, `set_input_mute`, `set_input_gain`, `set_input_gain_lock`, `set_input_mic_pc_mix`, `set_input_effect_enabled` |
 | Выходы | `set_output_device`, `set_main_output`, `set_output_level`, `set_output_mute`, `set_output_mix`, `remove_output_from_mix` |
 | Каналы | `set_channel`, `set_channel_level`, `set_channel_mute`, `set_channel_mix_level`, `set_channel_mix_mute`, `set_channel_effect_enabled`, `add_to_channel` |
 | Миксы | `set_mix`, `set_mix_level`, `set_mix_mute` |
 | События | `on`, `off`, `on_typed`, `off_typed`, `stream_events` и специализированные stream-методы |
-| Подписки | `set_subscription`, `subscribe_focused_app`, `subscribe_level_meter`, `subscribe_realtime`, `try_subscribe_level_meters` |
+| Подписки | `set_subscription`, `subscribe_focused_app`, `subscribe_level_meter`, `subscribe_all_level_meters` |
 | Интеграции | `set_plugin_info`, `call` |
 
-Setter-методы принимают типизированные update-схемы. Обычные JSON-словари
-используются только на уровне `call()` и транспорта.
+Для пакетного обновления входов передайте `InputDeviceUpdate(device_id, inputs)`
+в `api.set_input_device()`. Модели запросов и исключения доступны из
+`wavelink_adapter` и `wavelink_adapter.api`.
 
 ## Обработка ошибок
 
@@ -467,18 +463,24 @@ from wavelink_adapter import (
     WaveLinkDisconnectedError,
     WaveLinkProtocolError,
     WaveLinkRpcError,
+    WaveLinkSchemaError,
+    WaveLinkSendError,
     WaveLinkTimeoutError,
 )
 
 
 try:
-    await client.set_channel_level(channel_id, 0.5)
+    await api.set_channel_level(channel_id, 0.5)
 except WaveLinkTimeoutError as exc:
     print("Wave Link не ответил:", exc)
 except WaveLinkDisconnectedError as exc:
     print("Соединение потеряно:", exc)
 except WaveLinkRpcError as exc:
     print("RPC error:", exc.code, exc.message, exc.data)
+except WaveLinkSchemaError as exc:
+    print("Неверные параметры:", exc)
+except WaveLinkSendError as exc:
+    print("Ошибка отправки:", exc)
 except WaveLinkProtocolError as exc:
     print("Неожиданная структура ответа:", exc)
 ```
@@ -487,9 +489,10 @@ except WaveLinkProtocolError as exc:
 |---|---|
 | `WaveLinkRpcError` | Wave Link вернул JSON-RPC `error`. |
 | `WaveLinkProtocolError` | Ответ не соответствует ожидаемому контракту. |
-| `WaveLinkDisconnectedError` | Соединение отсутствует или было потеряно. |
-| `WaveLinkTimeoutError` | Истёк таймаут RPC или ожидания реконнекта. |
-| `ConnectionError` | Не удалось подключиться ни к одному найденному порту. |
+| `WaveLinkDisconnectedError` | Сессия недоступна или сменилась во время запроса. |
+| `WaveLinkTimeoutError` | Истёк таймаут RPC или ожидания готовности. |
+| `WaveLinkSendError` | Не удалось закодировать или отправить запрос. |
+| `WaveLinkSchemaError` | Нарушена схема модели или параметров RPC. |
 
 ## Тесты
 
@@ -497,18 +500,17 @@ except WaveLinkProtocolError as exc:
 python -m unittest discover -v
 ```
 
-Для обычного прогона Wave Link не требуется. Тесты `next_adapter` проверяют
+Для обычного прогона Wave Link не требуется. Тесты проверяют
 19 методов и 16 типов уведомлений через локальный тестовый WebSocket-сервер.
 
 ### Интеграция с Wave Link 3.5
 
-Отдельный прогон проверяет разрабатываемый `next_adapter` из корня репозитория.
 Запустите Wave Link 3.5 с ревизией API 3 и активным индикатором уровня.
 Базовый набор проверяет чтение, кэш, подписки и ошибки для отсутствующих звуков.
 
 ```bash
-python -m unittest -v next_adapter.tests.live
-WAVELINK_SOAK_SECONDS=600 python -m unittest -v next_adapter.tests.live.LiveTests.test_soak
+python -m unittest -v tests.live
+WAVELINK_SOAK_SECONDS=600 python -m unittest -v tests.live.LiveTests.test_soak
 ```
 
 Для дополнительных проверок задайте переменные окружения перед запуском
@@ -543,12 +545,16 @@ WaveLinkAdapter/
 ├── src/
 │   └── wavelink_adapter/
 │       ├── __init__.py           # Публичный API
-│       ├── client.py             # WebSocket-транспорт и WaveLinkClient
-│       ├── models.py             # Типизированные модели API
+│       ├── composition.py        # Жизненный цикл WaveLinkAdapter
+│       ├── api/                  # WaveLinkAPI и публичные типы
+│       ├── runtime/              # Сессии, кэш, события и подписки
+│       ├── protocol/             # Типизированные модели и контракты RPC
+│       ├── messaging.py          # Сопоставление запросов и ответов, таймауты
+│       ├── transport/            # WebSocket и JSON-RPC
+│       ├── wave_link.py          # Поиск и проверка сервиса
 │       └── py.typed              # Маркер типизации PEP 561
-├── tests/
-│   ├── test_client.py            # Тесты ядра
-│   └── test_documentation.py     # Контроль публичных docstring
+├── tests/                        # Автотесты и отдельные проверки live.py
+├── docs/                         # Инструкции по миграции
 └── examples/
     └── web_mixer/
         ├── server.py             # HTTP / WebSocket-шлюз

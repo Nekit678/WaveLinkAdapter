@@ -3,12 +3,13 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 
-from next_adapter.protocol.models import (
+from wavelink_adapter import (
     ApplicationInfo,
     Channel,
     ChannelMix,
     ChannelMixUpdate,
     ChannelUpdate,
+    Effect,
     FocusedAppChanged,
     Input,
     InputDevice,
@@ -130,3 +131,89 @@ class ModelTests(unittest.TestCase):
         for model in (ChannelMixUpdate, SetOutputDeviceParams, SubscriptionUpdate):
             with self.subTest(model=model), self.assertRaises(WaveLinkSchemaError):
                 model()
+
+    def test_nested_response_supports_attributes_and_json_round_trip(self) -> None:
+        raw = {
+            "id": "microphone",
+            "name": "Mic",
+            "level": 0.75,
+            "isMuted": False,
+            "mixes": [{"id": "monitor", "level": 0.5}],
+            "effects": [{"id": "noise-removal", "isEnabled": True}],
+            "vendorField": {"revision": 3},
+        }
+
+        channel = Channel.from_dict(raw)
+
+        self.assertEqual(channel.id, "microphone")
+        self.assertEqual(channel.name, "Mic")
+        assert channel.mixes is not None and channel.effects is not None
+        self.assertIsInstance(channel.mixes[0], ChannelMix)
+        self.assertEqual(channel.mixes[0].level, 0.5)
+        self.assertIsInstance(channel.effects[0], Effect)
+        self.assertTrue(channel.effects[0].is_enabled)
+        self.assertEqual(channel.extra, {"vendorField": {"revision": 3}})
+        self.assertEqual(channel.to_dict(), raw)
+
+    def test_update_schema_uses_attributes_and_json_names(self) -> None:
+        update = ChannelUpdate(id="channel", is_muted=True, level=0.4)
+
+        self.assertEqual(
+            update.to_dict(),
+            {"id": "channel", "isMuted": True, "level": 0.4},
+        )
+
+    def test_channel_mix_accepts_id_and_mix_id_wire_shapes(self) -> None:
+        current = ChannelMix.from_dict({"id": "monitor", "level": 0.5})
+        documented = ChannelMix.from_dict({"mixId": "stream", "level": 0.7})
+
+        self.assertEqual(current.identifier, "monitor")
+        self.assertEqual(documented.identifier, "stream")
+        self.assertEqual(current.to_dict(), {"id": "monitor", "level": 0.5})
+        self.assertEqual(documented.to_dict(), {"mixId": "stream", "level": 0.7})
+
+    def test_hardware_metadata_is_typed_and_round_trips(self) -> None:
+        raw = {
+            "id": "wave-device",
+            "isWaveDevice": True,
+            "inputs": [
+                {
+                    "id": "microphone",
+                    "isGainLockOn": True,
+                    "micPcMix": {"value": 0.25, "isInverted": True},
+                    "effects": [
+                        {
+                            "id": "clipguard",
+                            "isEnabled": True,
+                            "isSupported": True,
+                        }
+                    ],
+                }
+            ],
+        }
+
+        device = InputDevice.from_dict(raw)
+
+        self.assertTrue(device.is_wave_device)
+        assert device.inputs is not None
+        mic = device.inputs[0]
+        self.assertTrue(mic.is_gain_lock_on)
+        assert mic.mic_pc_mix is not None and mic.effects is not None
+        self.assertTrue(mic.mic_pc_mix.is_inverted)
+        self.assertTrue(mic.effects[0].is_supported)
+        self.assertEqual(device.to_dict(), raw)
+
+    def test_nested_schema_rejects_invalid_field_types(self) -> None:
+        with self.assertRaisesRegex(WaveLinkSchemaError, r"mixes\[0\]\.level"):
+            Channel.from_dict(
+                {"id": "channel", "mixes": [{"id": "mix", "level": "loud"}]}
+            )
+
+        with self.assertRaisesRegex(WaveLinkSchemaError, r"id requires str"):
+            Channel(id=None)  # type: ignore[arg-type]
+
+        with self.assertRaisesRegex(WaveLinkSchemaError, r"mixes\[0\].*ChannelMix"):
+            Channel(
+                id="channel",
+                mixes=[{"id": "mix"}],  # type: ignore[list-item]
+            )

@@ -11,8 +11,8 @@ from functools import partial
 from time import monotonic
 from uuid import uuid4
 
-from next_adapter import WaveLinkAdapter
-from next_adapter.api import (
+from wavelink_adapter import WaveLinkAdapter
+from wavelink_adapter.api import (
     CommandResult,
     LevelMeterChanged,
     RestorationResult,
@@ -21,7 +21,7 @@ from next_adapter.api import (
     WaveLinkEvent,
     WaveLinkRpcError,
 )
-from next_adapter.protocol import NOTIFICATION_REGISTRY
+from wavelink_adapter.protocol import NOTIFICATION_REGISTRY
 
 
 class LiveTests(unittest.IsolatedAsyncioTestCase):

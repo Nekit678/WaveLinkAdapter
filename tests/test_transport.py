@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import websockets
 from websockets.asyncio.server import ServerConnection
 
-from next_adapter.transport import (
+from wavelink_adapter.transport import (
     Connected,
     ConnectionFailed,
     Disconnected,
@@ -30,7 +30,7 @@ from next_adapter.transport import (
     TransportPorts,
     TransportStopped,
 )
-from next_adapter.wave_link import WAVE_LINK_PROBE, discover_addresses
+from wavelink_adapter.wave_link import WAVE_LINK_PROBE, discover_addresses
 
 T = TypeVar("T")
 ADDRESS = "ws://127.0.0.1:1884"
@@ -154,7 +154,7 @@ class DiscoveryTests(unittest.TestCase):
 
             with (
                 patch.dict(os.environ, LOCALAPPDATA=str(local)),
-                patch("next_adapter.wave_link.Path", side_effect=[local, mounts]),
+                patch("wavelink_adapter.wave_link.Path", side_effect=[local, mounts]),
             ):
                 addresses = discover_addresses()
 
@@ -338,7 +338,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         async with asyncio.timeout(2):
             while len(socket.sent) < 3:
                 await asyncio.sleep(0)
-        with self.assertLogs("next_adapter.transport", "WARNING"):
+        with self.assertLogs("wavelink_adapter.transport", "WARNING"):
             await socket.notify("levelMeterChanged", {"n": 1})
             await socket.notify("levelMeterChanged", {"n": 2})
             await socket.respond(1, {"channels": [{"id": "channel"}]})
@@ -423,7 +423,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_bad_frames_and_encoding_error_leave_connection_usable(self) -> None:
         socket = FakeWaveLinkSocket()
         ports = (await self.connected(socket)).ports
-        with self.assertLogs("next_adapter.transport", "WARNING"):
+        with self.assertLogs("wavelink_adapter.transport", "WARNING"):
             for raw in (
                 "{",
                 "[]",

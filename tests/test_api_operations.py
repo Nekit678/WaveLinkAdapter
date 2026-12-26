@@ -4,7 +4,8 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock
 
-from next_adapter.api import (
+from wavelink_adapter import WaveLinkRpcError, clamp01
+from wavelink_adapter.api import (
     Channel,
     ChannelUpdate,
     CommandResult,
@@ -22,14 +23,30 @@ from next_adapter.api import (
     TriggerRandomSoundResult,
     WaveLinkAPI,
     WaveLinkDisconnectedError,
-    WaveLinkRpcError,
     WindowMode,
     WindowModeSettings,
 )
-from next_adapter.messaging import Connected, MessagingPort, Notification, RpcError
-from next_adapter.protocol import Protocol
-from next_adapter.runtime import Runtime
-from next_adapter.transport import Request
+from wavelink_adapter.messaging import Connected, MessagingPort, Notification, RpcError
+from wavelink_adapter.protocol import Protocol
+from wavelink_adapter.runtime import Runtime
+from wavelink_adapter.transport import Request
+
+
+class LevelValidationTests(unittest.TestCase):
+    def test_clamp_preserves_normalized_levels_and_limits_extremes(self) -> None:
+        self.assertEqual(clamp01(-1), 0.0)
+        self.assertEqual(clamp01(0.5), 0.5)
+        self.assertEqual(clamp01(2), 1.0)
+
+    def test_clamp_rejects_non_finite_boolean_and_text_values(self) -> None:
+        with self.assertRaises(ValueError):
+            clamp01(float("nan"))
+        with self.assertRaises(ValueError):
+            clamp01(float("inf"))
+        with self.assertRaises(TypeError):
+            clamp01(True)
+        with self.assertRaises(TypeError):
+            clamp01("0.5")  # type: ignore[arg-type]
 
 
 class APIOperationTests(unittest.IsolatedAsyncioTestCase):
@@ -126,7 +143,10 @@ class APIOperationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_device_controls_keep_nested_targets(self) -> None:
-        gain = {"id": "dev", "inputs": [{"id": "mic", "gain": {"value": 0.0}}]}
+        min_gain = {"id": "dev", "inputs": [{"id": "mic", "gain": {"value": 0.0}}]}
+        max_gain = {"id": "dev", "inputs": [{"id": "mic", "gain": {"value": 1.0}}]}
+        balance = {"id": "dev", "inputs": [{"id": "mic", "micPcMix": {"value": 0.0}}]}
+        lock = {"id": "dev", "inputs": [{"id": "mic", "isGainLockOn": True}]}
         dsp = {"id": "mic", "dspEffects": [{"id": "fx", "isEnabled": False}]}
         effect = {"id": "dev", "inputs": [dsp]}
         main = {"mainOutput": {"outputDeviceId": "dev", "outputId": "phones"}}
@@ -135,27 +155,42 @@ class APIOperationTests(unittest.IsolatedAsyncioTestCase):
             "dev",
             [InputUpdate("left", is_muted=True), InputUpdate("right", is_muted=False)],
         )
-        self.rpc.side_effect = [
-            both.to_dict(),
-            gain,
-            effect,
-            main,
-            {"outputDevice": output},
+        expected = [
+            ("setInputDevice", both.to_dict()),
+            ("setInputDevice", min_gain),
+            ("setInputDevice", max_gain),
+            ("setInputDevice", balance),
+            ("setInputDevice", lock),
+            ("setInputDevice", effect),
+            ("setOutputDevice", main),
+            ("setOutputDevice", {"outputDevice": output}),
         ]
+        self.rpc.side_effect = [payload for _, payload in expected]
         self.assertEqual(await self.api.set_input_device(both), both)
         await self.api.set_input_gain("dev", "mic", -0.5)
+        await self.api.set_input_gain("dev", "mic", 1.5)
+        await self.api.set_input_mic_pc_mix("dev", "mic", -1)
+        await self.api.set_input_gain_lock("dev", "mic", True)
         await self.api.set_input_effect_enabled("dev", "mic", "fx", False, dsp=True)
         await self.api.set_main_output("dev", "phones")
         await self.api.remove_output_from_mix("dev", "phones")
+        self.assertEqual(self.requests(), expected)
+
+    async def test_output_helpers_use_documented_nested_shape(self) -> None:
+        outputs = [
+            {"id": "phones", "level": 0.4},
+            {"id": "phones", "isMuted": True},
+            {"id": "phones", "mixId": "monitor"},
+        ]
+        payloads = [
+            {"outputDevice": {"id": "dev", "outputs": [output]}} for output in outputs
+        ]
+        self.rpc.side_effect = payloads
+        await self.api.set_output_level("dev", "phones", 0.4)
+        await self.api.set_output_mute("dev", "phones", True)
+        await self.api.set_output_mix("dev", "phones", "monitor")
         self.assertEqual(
-            self.requests(),
-            [
-                ("setInputDevice", both.to_dict()),
-                ("setInputDevice", gain),
-                ("setInputDevice", effect),
-                ("setOutputDevice", main),
-                ("setOutputDevice", {"outputDevice": output}),
-            ],
+            self.requests(), [("setOutputDevice", payload) for payload in payloads]
         )
 
     async def test_invalid_values_never_reach_messaging(self) -> None:
@@ -223,12 +258,16 @@ class APIOperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("setSubscription", [method for method, _ in self.requests()])
 
     async def test_revision_three_does_not_repeat_rejected_commands(self) -> None:
-        self.rpc.side_effect = RpcError(
-            Request(1, 1, "setChannel"), {"code": -32602, "message": "Bad shape"}
-        )
-        with self.assertRaises(WaveLinkRpcError):
-            await self.api.set_channel_mix_mute("mic", "mix", True)
-        self.rpc.assert_awaited_once()
+        for code, invalid_params in ((-32602, True), (-32004, False)):
+            with self.subTest(code=code):
+                self.rpc.reset_mock()
+                self.rpc.side_effect = RpcError(
+                    Request(1, 1, "setChannel"), {"code": code, "message": "Rejected"}
+                )
+                with self.assertRaises(WaveLinkRpcError) as raised:
+                    await self.api.set_channel_mix_mute("mic", "mix", True)
+                self.assertIs(raised.exception.is_invalid_params, invalid_params)
+                self.rpc.assert_awaited_once()
 
     async def test_soundboard_and_window_commands(self) -> None:
         category = "bc065550-aad7-4a80-aa01-502a03938c35"

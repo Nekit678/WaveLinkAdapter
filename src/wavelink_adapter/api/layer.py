@@ -25,7 +25,8 @@ from .subscriptions import SubscriptionsAPI
 class WaveLinkAPI(MixerAPI, DevicesAPI, SubscriptionsAPI, EventsAPI):
     """Application-facing API for one client, valid across reconnects.
 
-    Construct with runtime.port. The owner starts and stops the adapter.
+    Access this object through WaveLinkAdapter.api or the adapter's async
+    context manager. Await wait_until_ready() before sending commands.
     Read snapshot for local state or await a getter to query Wave Link.
     """
 

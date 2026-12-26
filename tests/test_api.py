@@ -8,7 +8,8 @@ from contextlib import aclosing
 from typing import Any, assert_type, get_args, get_overloads, get_type_hints
 from unittest.mock import AsyncMock
 
-from next_adapter.api import (
+import wavelink_adapter
+from wavelink_adapter.api import (
     ApplicationInfo,
     Channel,
     ChannelUpdate,
@@ -23,10 +24,10 @@ from next_adapter.api import (
     WaveLinkSendError,
     WaveLinkTimeoutError,
 )
-from next_adapter.messaging import Messaging
-from next_adapter.protocol import METHOD_REGISTRY, NOTIFICATION_REGISTRY, Protocol
-from next_adapter.runtime import Runtime, RuntimePort
-from next_adapter.transport import (
+from wavelink_adapter.messaging import Messaging
+from wavelink_adapter.protocol import METHOD_REGISTRY, NOTIFICATION_REGISTRY, Protocol
+from wavelink_adapter.runtime import Runtime, RuntimePort
+from wavelink_adapter.transport import (
     Connected,
     Disconnected,
     Incoming,
@@ -41,6 +42,15 @@ from next_adapter.transport import (
 
 
 class APIBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def test_package_reexports_the_application_api(self) -> None:
+        api = wavelink_adapter.api
+        self.assertCountEqual(
+            wavelink_adapter.__all__, [*api.__all__, "WaveLinkAdapter"]
+        )
+        for name in api.__all__:
+            with self.subTest(name=name):
+                self.assertIs(getattr(wavelink_adapter, name), getattr(api, name))
+
     def test_public_signatures_cover_registered_methods_and_events(self) -> None:
         for method in METHOD_REGISTRY:
             name = re.sub(r"([A-Z])", r"_\1", method).lower()
@@ -115,7 +125,7 @@ class APISessionTests(unittest.IsolatedAsyncioTestCase):
         async with aclosing(self.api.stream_sessions()) as sessions, asyncio.timeout(1):
             await anext(sessions)
             probe: JsonValue = {"appID": "EWL", "interfaceRevision": 3, "build": "bad"}
-            with self.assertLogs("next_adapter.runtime", level="WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", level="WARNING"):
                 self.sessions.put_nowait(Connected(1, "local", probe))
                 self.assertEqual((await anext(sessions)).phase, "restoring")
                 self.assertEqual((await anext(sessions)).phase, "disconnected")
@@ -143,7 +153,7 @@ class APISessionTests(unittest.IsolatedAsyncioTestCase):
         done = asyncio.Event()
         self.api.on_typed("channelChanged", received.append)
         self.api.on("after", lambda _: done.set())
-        with self.assertLogs("next_adapter.runtime", level="WARNING"):
+        with self.assertLogs("wavelink_adapter.runtime", level="WARNING"):
             self.notifications.put_nowait(Notification(1, "channelChanged", channel))
             self.notifications.put_nowait(
                 Notification(1, "channelChanged", {"id": "ok"})

@@ -6,9 +6,9 @@ from contextlib import aclosing
 from typing import assert_type, get_args, get_origin, get_overloads, get_type_hints
 from unittest.mock import Mock
 
-from next_adapter.api import Channel, WaveLinkAPI, WaveLinkEvent
-from next_adapter.protocol import NOTIFICATION_REGISTRY
-from next_adapter.runtime import RuntimePort
+from wavelink_adapter.api import Channel, WaveLinkAPI, WaveLinkEvent
+from wavelink_adapter.protocol import NOTIFICATION_REGISTRY
+from wavelink_adapter.runtime import RuntimePort
 
 
 class APIStreamTests(unittest.IsolatedAsyncioTestCase):

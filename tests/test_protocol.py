@@ -12,7 +12,7 @@ from typing import (
 )
 from unittest.mock import AsyncMock
 
-from next_adapter.messaging import (
+from wavelink_adapter.messaging import (
     Connected,
     ConnectionFailed,
     Disconnected,
@@ -24,7 +24,7 @@ from next_adapter.messaging import (
     RpcError,
     SessionEvent,
 )
-from next_adapter.protocol import (
+from wavelink_adapter.protocol import (
     METHOD_REGISTRY,
     AddToChannelParams,
     CommandResult,
@@ -45,7 +45,7 @@ from next_adapter.protocol import (
     WindowMode,
     WindowModeSettings,
 )
-from next_adapter.protocol.models import (
+from wavelink_adapter.protocol.models import (
     ApplicationInfo,
     Channel,
     ChannelMix,
@@ -76,8 +76,8 @@ from next_adapter.protocol.models import (
     SubscriptionUpdate,
     WaveLinkSchemaError,
 )
-from next_adapter.transport import Incoming, Request, Response, TransportPorts
-from next_adapter.wave_link import WAVE_LINK_PROBE
+from wavelink_adapter.transport import Incoming, Request, Response, TransportPorts
+from wavelink_adapter.wave_link import WAVE_LINK_PROBE
 
 
 class ProtocolTests(unittest.IsolatedAsyncioTestCase):

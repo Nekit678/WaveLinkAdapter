@@ -252,7 +252,11 @@ class Runtime:
                             )
                         )
                 elif isinstance(event, Connected):
-                    self._reset_session(SessionStatus("restoring", event.connection_id))
+                    self._reset_session(
+                        SessionStatus(
+                            "restoring", event.connection_id, address=event.address
+                        )
+                    )
                     worker = group.create_task(
                         self._serve(event),
                         name=f"WaveLinkSession-{event.connection_id}",
@@ -308,7 +312,12 @@ class Runtime:
         if connection_id != self._connection_id:
             return
         self._sessions.publish(
-            SessionStatus("ready", connection_id, restoration=tuple(results))
+            SessionStatus(
+                "ready",
+                connection_id,
+                restoration=tuple(results),
+                address=connection.address,
+            )
         )
         self._changed.set()
         await self._read_notifications(connection_id)

@@ -21,7 +21,9 @@ class PublicApiDocumentationTests(unittest.TestCase):
 
         self.assertEqual(missing, [], f"missing public docstrings: {missing}")
 
-    def test_public_methods_defined_by_exported_classes_have_docstrings(self) -> None:
+    def test_public_methods_including_inherited_operations_have_docstrings(
+        self,
+    ) -> None:
         missing: list[str] = []
 
         for class_name in wavelink_adapter.__all__:
@@ -31,9 +33,10 @@ class PublicApiDocumentationTests(unittest.TestCase):
             if not value.__module__.startswith("wavelink_adapter"):
                 continue
 
-            for method_name, descriptor in vars(value).items():
+            for method_name, descriptor in inspect.getmembers_static(value):
                 if method_name.startswith("_"):
                     continue
+                target: object | None
                 if isinstance(descriptor, (classmethod, staticmethod)):
                     target = descriptor.__func__
                 elif isinstance(descriptor, property):

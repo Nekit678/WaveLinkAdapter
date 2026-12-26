@@ -51,12 +51,16 @@ def restoration_result(
 
 @dataclass(frozen=True, slots=True)
 class SessionStatus:
-    """A session transition. A ready connection can have failed recovery steps."""
+    """A session transition. A ready connection can have failed recovery steps.
+
+    The verified WebSocket address is available while restoring and ready.
+    """
 
     phase: Literal["disconnected", "failed", "restoring", "ready", "stopped"]
     connection_id: int | None = None
     reason: str | None = None
     restoration: tuple[RestorationResult, ...] = ()
+    address: str | None = None
 
     @property
     def is_ready(self) -> bool:

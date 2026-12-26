@@ -8,7 +8,7 @@ from dataclasses import FrozenInstanceError
 from typing import assert_type
 from unittest.mock import AsyncMock
 
-from next_adapter.api import (
+from wavelink_adapter.api import (
     Channel,
     JsonValue,
     RestorationResult,
@@ -17,10 +17,10 @@ from next_adapter.api import (
     WaveLinkAPI,
     WaveLinkDisconnectedError,
 )
-from next_adapter.messaging import MessagingPort, RpcError
-from next_adapter.protocol import Protocol
-from next_adapter.runtime import Runtime
-from next_adapter.transport import (
+from wavelink_adapter.messaging import MessagingPort, RpcError
+from wavelink_adapter.protocol import Protocol
+from wavelink_adapter.runtime import Runtime
+from wavelink_adapter.transport import (
     Connected,
     ConnectionFailed,
     Disconnected,
@@ -131,7 +131,7 @@ class APISessionStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.api.is_ready)
             with self.assertRaises(WaveLinkDisconnectedError):
                 await self.api.get_channels()
-            with self.assertLogs("next_adapter.runtime", "WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
                 release.set()
                 partial = await self.api.wait_until_ready(timeout=1)
             self.assertEqual(await self.expect(stream, "ready"), partial)
@@ -180,7 +180,7 @@ class APISessionStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(interrupted.reason, "connection changed")
             self.assertFalse(self.api.is_ready)
             self.sessions.put_nowait(Disconnected(2, "late disconnect", 0))
-            with self.assertLogs("next_adapter.runtime", "WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
                 self.connect(3)
                 await self.expect(stream, "restoring")
                 ready = await self.expect(stream, "ready")
@@ -199,14 +199,14 @@ class APISessionStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             for stream in (slow, fast):
                 await self.expect(stream, "disconnected")
-            with self.assertLogs("next_adapter.runtime", "WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
                 self.connect(1)
                 await self.expect(fast, "restoring")
                 ready = await self.expect(fast, "ready")
             self.assertEqual(await self.expect(slow, "ready"), ready)
             self.sessions.put_nowait(Disconnected(1, "lost", 0))
             await self.expect(fast, "disconnected")
-            with self.assertLogs("next_adapter.runtime", "WARNING"):
+            with self.assertLogs("wavelink_adapter.runtime", "WARNING"):
                 await self.runtime.stop()
             for stream in (slow, fast):
                 self.assertEqual(await self.expect(stream, "stopped"), self.api.session)

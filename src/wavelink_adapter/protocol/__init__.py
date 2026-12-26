@@ -2,8 +2,8 @@
 
 Use the protocol models with a connected port, for example::
 
-    from next_adapter.protocol.models import ChannelUpdate
-    from next_adapter.protocol import Connected, Protocol, ProtocolPort
+    from wavelink_adapter.protocol.models import ChannelUpdate
+    from wavelink_adapter.protocol import Connected, Protocol, ProtocolPort
 
     protocol = Protocol(messaging.port)
     port: ProtocolPort = protocol.port
@@ -32,7 +32,7 @@ Runtime keeps remote changes separate from local channels and mixes.
 
 For revision 3, Runtime wraps direct setOutputDevice updates and converts
 setChannel mixId references to id. When calling Protocol directly, supply
-SetOutputDeviceParams and ChannelMixUpdate(id=...) from next_adapter.protocol.models.
+SetOutputDeviceParams and ChannelMixUpdate(id=...) from wavelink_adapter.protocol.models.
 Device models expose gain.unit, mic_pc_mix.step_size and output.supports_mute.
 """
 

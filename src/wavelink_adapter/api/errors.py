@@ -36,6 +36,11 @@ class WaveLinkRpcError(RuntimeError):
         self.request_id = rejection.request_id
         super().__init__(str(rejection))
 
+    @property
+    def is_invalid_params(self) -> bool:
+        """Whether Wave Link returned the JSON-RPC invalid parameters code."""
+        return self.code == -32602
+
 
 class WaveLinkSendError(RuntimeError):
     """The request could not be encoded or sent."""

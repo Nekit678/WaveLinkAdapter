@@ -1,14 +1,16 @@
-"""Async Wave Link API for applications using the development adapter.
+"""Public Wave Link operations, models, event handlers and exceptions.
 
-Pass the port of a started Runtime to WaveLinkAPI::
+Use the API returned by WaveLinkAdapter::
 
-    api = WaveLinkAPI(runtime.port)
-    api.on_typed("channelChanged", print)
-    session = await api.wait_until_ready(timeout=5)
-    for failure in session.failures:
-        print(failure.operation, failure.target_id, failure.error)
-    channels = await api.get_channels()
-    snapshot = api.snapshot
+    from wavelink_adapter import WaveLinkAdapter
+
+    async with WaveLinkAdapter() as api:
+        api.on_typed("channelChanged", print)
+        session = await api.wait_until_ready(timeout=5)
+        for failure in session.failures:
+            print(failure.operation, failure.target_id, failure.error)
+        channels = await api.get_channels()
+        snapshot = api.snapshot
 
 For a long-lived application, stream_sessions() reports the current session
 and subsequent transitions. Refresh the required collections on each new
@@ -18,6 +20,8 @@ Named operations return typed models. For dynamic method names, call() uses
 the same contracts. Only unregistered methods take and return plain JSON.
 Server subscriptions and local event listeners have independent lifetimes.
 """
+
+from typing import TypeAlias
 
 from ..protocol import (
     AddToChannelParams,
@@ -49,6 +53,7 @@ from ..protocol.models import (
     FocusedAppChanged,
     FocusedAppChannel,
     FocusedAppSubscription,
+    IdentifiedObject,
     ImageInfo,
     Input,
     InputDevice,
@@ -90,6 +95,9 @@ from .errors import (
     WaveLinkTimeoutError,
 )
 from .layer import WaveLinkAPI
+from .validation import normalized_level as clamp01
+
+JsonScalar: TypeAlias = str | int | float | bool | None
 
 __all__ = [
     "AddToChannelParams",
@@ -107,12 +115,14 @@ __all__ = [
     "FocusedAppChanged",
     "FocusedAppChannel",
     "FocusedAppSubscription",
+    "IdentifiedObject",
     "ImageInfo",
     "Input",
     "InputDevice",
     "InputDeviceUpdate",
     "InputUpdate",
     "JsonModel",
+    "JsonScalar",
     "JsonValue",
     "LevelMeterChanged",
     "LevelMeterSubscription",
@@ -155,4 +165,5 @@ __all__ = [
     "WaveLinkTimeoutError",
     "WindowMode",
     "WindowModeSettings",
+    "clamp01",
 ]
