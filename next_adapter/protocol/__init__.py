@@ -23,6 +23,8 @@ from ..messaging import (
     ConnectionFailed,
     Disconnected,
     JsonValue,
+    MessagingStopped,
+    ResponseInfo,
     SessionEvent,
 )
 from .contracts import (
@@ -30,6 +32,7 @@ from .contracts import (
     NOTIFICATION_REGISTRY,
     AddToChannelParams,
     MethodContract,
+    MethodResult,
     SetPluginInfoParams,
     WaveLinkEvent,
 )
@@ -39,6 +42,8 @@ from .layer import (
     Protocol,
     ProtocolNotification,
     ProtocolPort,
+    WaveLinkCalls,
+    application_info_from_probe,
 )
 
 __all__ = [
@@ -51,11 +56,16 @@ __all__ = [
     "Disconnected",
     "DynamicMethod",
     "JsonValue",
+    "MessagingStopped",
     "MethodContract",
+    "MethodResult",
     "Protocol",
     "ProtocolNotification",
     "ProtocolPort",
+    "ResponseInfo",
     "SessionEvent",
     "SetPluginInfoParams",
+    "WaveLinkCalls",
     "WaveLinkEvent",
+    "application_info_from_probe",
 ]

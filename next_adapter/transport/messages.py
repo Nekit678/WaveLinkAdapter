@@ -8,6 +8,7 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import TypeAlias
 
 JsonValue: TypeAlias = (
@@ -57,6 +58,10 @@ class Response:
     request_id: int
     result: JsonValue = None
     error: dict[str, JsonValue] | None = None
+    # Stamp both kinds of frames before they enter independently consumed queues.
+    received_at_ns: int = field(
+        default_factory=monotonic_ns, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +85,9 @@ class Notification:
     connection_id: int
     method: str
     params: JsonValue
+    received_at_ns: int = field(
+        default_factory=monotonic_ns, compare=False, kw_only=True
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,1009 @@
+from __future__ import annotations
+
+import asyncio
+import unittest
+from contextlib import aclosing
+from typing import assert_type
+from unittest.mock import AsyncMock, call
+
+from wavelink_adapter.models import (
+    ApplicationInfo,
+    Channel,
+    ChannelUpdate,
+    FocusedAppChanged,
+    FocusedAppSubscription,
+    Input,
+    InputDevice,
+    LevelMeterChanged,
+    LevelMeterSubscription,
+    MainOutput,
+    MeterEntry,
+    Mix,
+    Output,
+    OutputDevice,
+    SubscriptionUpdate,
+)
+
+from next_adapter.messaging import Messaging, MessagingPort, Notification, RpcError
+from next_adapter.protocol import (
+    Connected,
+    ConnectionFailed,
+    ContractError,
+    Disconnected,
+    DynamicMethod,
+    JsonValue,
+    MessagingStopped,
+    Protocol,
+    ProtocolNotification,
+    ProtocolPort,
+    ResponseInfo,
+    SessionEvent,
+    SetPluginInfoParams,
+    WaveLinkEvent,
+)
+from next_adapter.runtime import Runtime, RuntimePort, RuntimeStopped, StateSnapshot
+from next_adapter.transport import Incoming, Request, Response, TransportPorts
+
+
+def connected(connection_id: int) -> Connected:
+    return Connected(connection_id, "local", {"appID": "EWL", "interfaceRevision": 1})
+
+
+def focused(enabled: bool = True) -> SubscriptionUpdate:
+    return SubscriptionUpdate(focused_app_changed=FocusedAppSubscription(enabled))
+
+
+def meter(sub_id: str | None, enabled: bool = True) -> SubscriptionUpdate:
+    return SubscriptionUpdate(
+        level_meter_changed=LevelMeterSubscription("input", "dev", enabled, sub_id)
+    )
+
+
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.sessions: asyncio.Queue[SessionEvent] = asyncio.Queue()
+        self.notifications: asyncio.Queue[Notification] = asyncio.Queue()
+        self.messaging = AsyncMock(spec_set=MessagingPort)
+        self.messaging.next_session_event.side_effect = self.sessions.get
+        self.messaging.next_notification.side_effect = self.notifications.get
+        self.runtime = Runtime(Protocol(self.messaging).port)
+        self.port: RuntimePort = self.runtime.port
+        self.addAsyncCleanup(self.runtime.stop)
+
+    async def connect(self) -> None:
+        self.runtime.start()
+        self.sessions.put_nowait(connected(1))
+        self.assertEqual(await self.port.wait_until_ready(timeout=1), 1)
+
+    async def notify(
+        self, method: str, params: JsonValue, connection_id: int = 1
+    ) -> None:
+        """Wait for the raw phase, after the cache update and all typed handlers."""
+        done = asyncio.Event()
+
+        def complete(value: JsonValue) -> None:
+            done.set()
+
+        self.port.on(method, complete)
+        self.notifications.put_nowait(Notification(connection_id, method, params))
+        try:
+            await asyncio.wait_for(done.wait(), timeout=1)
+        finally:
+            self.port.off(method, complete)
+
+    async def test_port_only_exposes_application_operations(self) -> None:
+        port = self.port
+        self.assertEqual(
+            {name for name in dir(port) if not name.startswith("_")},
+            {
+                "is_ready",
+                "connection_id",
+                "wait_until_ready",
+                "call",
+                "state",
+                "on",
+                "off",
+                "on_typed",
+                "off_typed",
+                "stream_events",
+            },
+        )
+        with self.assertRaises(AttributeError):
+            setattr(port, "call", AsyncMock())
+        with self.assertRaises(ConnectionError):
+            await port.call("getChannels")
+        with self.assertRaises(ConnectionError):
+            await port.wait_until_ready()
+        self.runtime.start()
+        self.sessions.put_nowait(ConnectionFailed("offline"))
+        with self.assertRaises(TimeoutError):
+            await port.wait_until_ready(timeout=0.01)
+        for value in (0, -1, float("inf"), float("nan")):
+            with self.assertRaises(ValueError):
+                await port.wait_until_ready(value)
+        self.assertFalse(port.is_ready)
+        self.assertIsNone(port.connection_id)
+        self.messaging.call.assert_not_awaited()
+
+        await self.connect()
+        self.assertIs(self.runtime.port, port)
+        self.assertTrue(port.is_ready)
+        self.assertEqual(port.state.application_info, ApplicationInfo("EWL", 1))
+        with self.assertRaises(ConnectionError):
+            await port.call("getChannels", expected_connection_id=2)
+        self.messaging.call.assert_not_awaited()
+        self.messaging.call.return_value = {"id": "mic", "isMuted": True}
+        result = await port.call(
+            "setChannel", ChannelUpdate("mic", is_muted=True), timeout=1
+        )
+        assert_type(result, ChannelUpdate)
+        self.messaging.call.assert_awaited_once_with(
+            "setChannel",
+            {"id": "mic", "isMuted": True},
+            timeout=1,
+            expected_connection_id=1,
+        )
+        self.assertEqual(port.state.channels, ())
+
+    async def test_partial_channel_updates_cache_before_typed_then_raw(self) -> None:
+        await self.connect()
+        self.messaging.call.return_value = {
+            "channels": [{"id": "mic", "name": "Mic", "level": 0.1, "future": [1]}]
+        }
+        channels = await self.port.call("getChannels")
+        assert_type(channels, list[Channel])
+        before = self.port.state
+        channels[0].name = "changed by caller"
+        self.port.state.channels[0].extra.clear()
+        received: list[object] = []
+
+        async def typed(event: WaveLinkEvent) -> None:
+            received.extend([event, self.port.state.channels])
+
+        self.port.on_typed("channelChanged", typed)
+        self.port.on("channelChanged", received.append)
+        params: JsonValue = {"id": "mic", "level": 0.8}
+        await self.notify("channelChanged", params)
+        expected = Channel("mic", name="Mic", level=0.8, extra={"future": [1]})
+        self.assertEqual(received, [expected, (expected,), params])
+        self.assertEqual(before.channels[0].level, 0.1)
+        self.assertEqual(self.port.state.channels, (expected,))
+        self.assertTrue(self.port.off_typed("channelChanged", typed))
+        self.assertFalse(self.port.off_typed("channelChanged", typed))
+        self.assertTrue(self.port.off("channelChanged", received.append))
+        self.assertFalse(self.port.off("channelChanged", received.append))
+        await self.notify("channelChanged", {"id": "second"})
+        self.assertEqual(self.port.state.channels, (expected, Channel("second")))
+        await self.notify("channelsChanged", {"channels": []})
+        self.assertEqual(self.port.state.channels, ())
+        self.assertEqual(len(received), 3)
+
+    async def test_getters_and_notifications_share_nested_device_state(self) -> None:
+        await self.connect()
+        self.messaging.call.side_effect = [
+            {
+                "inputDevices": [
+                    {
+                        "id": "dev",
+                        "inputs": [{"id": "mic", "name": "Mic"}, {"id": "aux"}],
+                    }
+                ]
+            },
+            {
+                "mainOutput": {"outputDeviceId": "dev", "outputId": "a"},
+                "outputDevices": [
+                    {"id": "dev", "outputs": [{"id": "a", "name": "A"}, {"id": "b"}]}
+                ],
+            },
+            {"mixes": [{"id": "mix", "name": "Stream", "isMuted": True}]},
+            {"appID": "EWL", "interfaceRevision": "2"},
+        ]
+        await self.port.call("getInputDevices")
+        await self.port.call("getOutputDevices")
+        await self.port.call("getMixes")
+        await self.port.call("getApplicationInfo")
+        before = self.port.state
+        await self.notify(
+            "inputDeviceChanged",
+            {"id": "dev", "inputs": [{"id": "mic", "isMuted": True}]},
+        )
+        await self.notify(
+            "outputDeviceChanged", {"id": "dev", "outputs": [{"id": "a", "level": 0}]}
+        )
+        await self.notify("mixChanged", {"id": "mix", "isMuted": False})
+        after = self.port.state
+        self.assertEqual(after.application_info, ApplicationInfo("EWL", "2"))
+        self.assertEqual(
+            after.input_devices,
+            (
+                InputDevice(
+                    "dev",
+                    inputs=[Input("mic", name="Mic", is_muted=True), Input("aux")],
+                ),
+            ),
+        )
+        self.assertEqual(
+            after.output_devices,
+            (
+                OutputDevice(
+                    "dev", outputs=[Output("a", name="A", level=0), Output("b")]
+                ),
+            ),
+        )
+        self.assertEqual(after.main_output, MainOutput("dev", "a"))
+        self.assertEqual(after.mixes, (Mix("mix", name="Stream", is_muted=False),))
+        self.assertTrue(before.mixes[0].is_muted)
+        self.assertNotEqual(before.input_devices, after.input_devices)
+        self.assertNotEqual(before.output_devices, after.output_devices)
+        await self.notify("mixesChanged", {"mixes": [{"id": "other"}]})
+        await self.notify("inputDevicesChanged", {"inputDevices": []})
+        await self.notify(
+            "outputDevicesChanged",
+            {
+                "mainOutput": {"outputDeviceId": "other", "outputId": ""},
+                "outputDevices": [],
+            },
+        )
+        self.assertEqual(
+            self.port.state,
+            StateSnapshot(
+                application_info=ApplicationInfo("EWL", "2"),
+                mixes=(Mix("other"),),
+                main_output=MainOutput("other", ""),
+            ),
+        )
+
+    async def test_dynamic_methods_do_not_write_notification_state(self) -> None:
+        await self.connect()
+        self.messaging.call.return_value = ["unknown"]
+        result = await self.port.call(DynamicMethod("channelsChanged"), {"key": 1})
+        self.assertEqual(result, ["unknown"])
+        self.assertEqual(self.port.state.channels, ())
+
+    async def test_invalid_and_unknown_notifications_are_still_delivered_raw(
+        self,
+    ) -> None:
+        await self.connect()
+        raw: list[JsonValue] = []
+        typed: list[WaveLinkEvent] = []
+        self.port.on("channelChanged", raw.append)
+        self.port.on("custom", raw.append)
+        self.port.on_typed("channelChanged", typed.append)
+        with self.assertRaises(ValueError):
+            self.port.on_typed("custom", typed.append)
+        with self.assertLogs("next_adapter.runtime", "WARNING"):
+            await self.notify("channelChanged", {"id": 5})
+        self.assertEqual(self.port.state.channels, ())
+        await self.notify("custom", [True, None])
+        await self.notify("channelChanged", {"id": "mic"})
+        self.assertEqual(raw, [{"id": 5}, [True, None], {"id": "mic"}])
+        self.assertEqual(typed, [Channel("mic")])
+
+    async def test_handlers_can_fail_cancel_call_and_stop_the_runtime(self) -> None:
+        await self.connect()
+        self.messaging.call.return_value = {"mixes": [{"id": "stream"}]}
+        stopped = asyncio.Event()
+        results: list[object] = []
+
+        def fail(_: object) -> None:
+            raise ValueError("boom")
+
+        async def cancel(_: object) -> None:
+            raise asyncio.CancelledError
+
+        async def handle(_: object) -> None:
+            results.append(await self.port.call("getMixes"))
+            await self.runtime.stop()
+            stopped.set()
+
+        self.port.on_typed("mixChanged", fail)
+        self.port.on("mixChanged", cancel)
+        self.port.on("mixChanged", handle)
+        self.port.on("mixChanged", results.append)
+        with self.assertLogs("next_adapter.runtime", "ERROR") as errors:
+            self.notifications.put_nowait(Notification(1, "mixChanged", {"id": "mix"}))
+            await asyncio.wait_for(stopped.wait(), timeout=1)
+        self.assertEqual(len(errors.records), 2)
+        self.assertEqual(results, [[Mix("stream")]])
+        self.assertFalse(self.port.is_ready)
+        with self.assertRaises(RuntimeStopped):
+            self.runtime.start()
+
+    async def test_cancelling_current_handler_task_keeps_session_alive(self) -> None:
+        await self.connect()
+        received: list[object] = []
+
+        async def cancel(_: object) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            await asyncio.sleep(0)
+
+        self.port.on_typed("channelChanged", cancel)
+        self.port.on_typed("channelChanged", received.append)
+        self.port.on("channelChanged", received.append)
+        with self.assertLogs("next_adapter.runtime", "ERROR"):
+            await self.notify("channelChanged", {"id": "one"})
+        self.port.off_typed("channelChanged", cancel)
+        await self.notify("channelChanged", {"id": "two"})
+        self.assertEqual(
+            received, [Channel("one"), {"id": "one"}, Channel("two"), {"id": "two"}]
+        )
+        self.assertTrue(self.port.is_ready)
+        self.assertEqual(self.port.state.channels, (Channel("one"), Channel("two")))
+
+    async def test_handlers_and_streams_get_independent_nested_values(self) -> None:
+        await self.connect()
+        typed: list[WaveLinkEvent] = []
+        raw: list[JsonValue] = []
+
+        def mutate(event: WaveLinkEvent) -> None:
+            assert isinstance(event, Channel)
+            event.level = 0.9
+            event.extra.clear()
+
+        def change_raw(params: JsonValue) -> None:
+            assert isinstance(params, dict)
+            nested = params["nested"]
+            assert isinstance(nested, list)
+            nested.clear()
+
+        self.port.on_typed("channelChanged", mutate)
+        self.port.on_typed("channelChanged", typed.append)
+        self.port.on("channelChanged", change_raw)
+        self.port.on("channelChanged", raw.append)
+        stream = self.port.stream_events("channelChanged")
+        async with asyncio.timeout(2), aclosing(stream):
+            event = asyncio.ensure_future(anext(stream))
+            await asyncio.sleep(0)
+            await self.notify(
+                "channelChanged", {"id": "mic", "level": 0.1, "nested": [1]}
+            )
+            expected = Channel("mic", level=0.1, extra={"nested": [1]})
+            self.assertEqual(raw, [expected.to_dict()])
+            self.assertEqual(typed, [expected])
+            mutate(typed[0])
+            self.assertEqual(await event, expected)
+            self.assertEqual(self.port.state.channels, (expected,))
+
+    async def test_stream_backpressure_cleanup_and_shutdown(self) -> None:
+        await self.connect()
+        with self.assertRaises(ValueError):
+            await anext(self.port.stream_events("custom"))
+        with self.assertRaises(ValueError):
+            await anext(self.port.stream_events("levelMeterChanged", queue_size=0))
+        stream = self.port.stream_events("levelMeterChanged", queue_size=1)
+        first = asyncio.ensure_future(anext(stream))
+        await asyncio.sleep(0)
+        await self.notify("levelMeterChanged", {"channels": [{"id": "a"}]})
+        self.assertEqual(await first, LevelMeterChanged(channels=[MeterEntry("a")]))
+        await self.notify("levelMeterChanged", {"channels": [{"id": "b"}]})
+        with self.assertLogs("next_adapter.runtime", "WARNING"):
+            await self.notify("levelMeterChanged", {"channels": [{"id": "c"}]})
+        self.assertEqual(
+            await anext(stream), LevelMeterChanged(channels=[MeterEntry("b")])
+        )
+        self.assertEqual(
+            self.port.state.level_meters, LevelMeterChanged(channels=[MeterEntry("c")])
+        )
+        await stream.aclose()
+        with self.assertNoLogs("next_adapter.runtime", "WARNING"):
+            await self.notify("levelMeterChanged", {})
+            await self.notify("levelMeterChanged", {})
+        await self.notify("focusedAppChanged", {"id": "app"})
+        self.assertEqual(self.port.state.focused_app, FocusedAppChanged("app"))
+        self.messaging.call.assert_not_awaited()
+        other = self.port.stream_events("mixChanged")
+        waiting = asyncio.ensure_future(anext(other))
+        await asyncio.sleep(0)
+        await self.runtime.stop()
+        with self.assertRaises(StopAsyncIteration):
+            await waiting
+
+    async def test_stream_survives_reconnect_without_buffered_old_events(self) -> None:
+        await self.connect()
+        stream = self.port.stream_events("channelChanged", queue_size=1)
+        async with asyncio.timeout(2), aclosing(stream):
+            first = asyncio.ensure_future(anext(stream))
+            await asyncio.sleep(0)
+            await self.notify("channelChanged", {"id": "first"})
+            self.assertEqual(await first, Channel("first"))
+            await self.notify("channelChanged", {"id": "buffered"})
+            self.sessions.put_nowait(Disconnected(1, "lost", 0))
+            self.sessions.put_nowait(connected(2))
+            while self.port.connection_id != 2:
+                await asyncio.sleep(0)
+            await self.port.wait_until_ready()
+            await self.notify("channelChanged", {"id": "new"}, connection_id=2)
+            self.assertEqual(await anext(stream), Channel("new"))
+
+    async def test_handler_can_stop_during_disconnect_cleanup(self) -> None:
+        await self.connect()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def handler(_: object) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await self.runtime.stop()
+                stopped.set()
+
+        self.port.on("custom", handler)
+        async with asyncio.timeout(2):
+            self.notifications.put_nowait(Notification(1, "custom", None))
+            await started.wait()
+            self.sessions.put_nowait(Disconnected(1, "lost", 0))
+            await stopped.wait()
+            self.assertFalse(self.port.is_ready)
+
+    async def test_stop_interrupts_pending_calls_and_ready_waiters(self) -> None:
+        await self.connect()
+        started = asyncio.Event()
+
+        async def blocked(*args: object, **kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        self.messaging.call.side_effect = blocked
+        async with asyncio.timeout(2):
+            pending = asyncio.create_task(self.port.call("getChannels"))
+            await started.wait()
+            self.sessions.put_nowait(Disconnected(1, "gone", 0))
+            while self.port.is_ready:
+                await asyncio.sleep(0)
+            waiter = asyncio.create_task(self.port.wait_until_ready())
+            await asyncio.sleep(0)
+            await self.runtime.stop()
+            for task in (pending, waiter):
+                with self.assertRaises(RuntimeStopped):
+                    await task
+            with self.assertRaises(RuntimeStopped):
+                await self.port.call("getChannels")
+            self.assertEqual(self.port.state, StateSnapshot())
+
+    async def test_restore_only_confirmed_subscriptions_and_plugin_snapshot(
+        self,
+    ) -> None:
+        await self.connect()
+        plugin = SetPluginInfoParams(["SD"])
+        self.messaging.call.return_value = {}
+        await self.port.call("setPluginInfo", plugin)
+        plugin.connected_devices.clear()
+
+        other = SubscriptionUpdate(
+            level_meter_changed=LevelMeterSubscription("output", "dev", True, "a")
+        )
+        combined = SubscriptionUpdate(
+            focused_app_changed=FocusedAppSubscription(True),
+            level_meter_changed=LevelMeterSubscription("input", "dev", True, "a"),
+        )
+        for params in (combined, meter("b"), meter("a", False), other, meter("b")):
+            self.messaging.call.return_value = params.to_dict()
+            await self.port.call("setSubscription", params)
+        self.messaging.call.return_value = focused(False).to_dict()
+        with self.assertRaises(ContractError):
+            await self.port.call("setSubscription", meter("bad"))
+        self.port.on_typed("focusedAppChanged", print)
+        self.port.off_typed("focusedAppChanged", print)
+        self.messaging.call.reset_mock()
+        self.messaging.call.side_effect = [
+            {},
+            TimeoutError(),
+            meter("b").to_dict(),
+            other.to_dict(),
+            meter(None, False).to_dict(),
+            focused(False).to_dict(),
+            {},
+            other.to_dict(),
+        ]
+        async with asyncio.timeout(2):
+            with self.assertLogs("next_adapter.runtime", "WARNING"):
+                self.sessions.put_nowait(Disconnected(1, "gone", 0))
+                self.sessions.put_nowait(connected(2))
+                while self.port.connection_id != 2:
+                    await asyncio.sleep(0)
+                self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertEqual(
+                self.messaging.call.await_args_list,
+                [
+                    call(
+                        "setPluginInfo",
+                        {"connectedDevices": ["SD"]},
+                        timeout=None,
+                        expected_connection_id=2,
+                    ),
+                    call(
+                        "setSubscription",
+                        focused().to_dict(),
+                        timeout=None,
+                        expected_connection_id=2,
+                    ),
+                    call(
+                        "setSubscription",
+                        meter("b").to_dict(),
+                        timeout=None,
+                        expected_connection_id=2,
+                    ),
+                    call(
+                        "setSubscription",
+                        other.to_dict(),
+                        timeout=None,
+                        expected_connection_id=2,
+                    ),
+                ],
+            )
+            await self.port.call("setSubscription", meter(None, False))
+            await self.port.call("setSubscription", focused(False))
+            self.messaging.call.reset_mock()
+            self.sessions.put_nowait(Disconnected(2, "gone", 0))
+            self.sessions.put_nowait(connected(3))
+            while self.port.connection_id != 3:
+                await asyncio.sleep(0)
+            self.assertEqual(await self.port.wait_until_ready(), 3)
+            self.assertEqual(
+                self.messaging.call.await_args_list,
+                [
+                    call(
+                        "setPluginInfo",
+                        {"connectedDevices": ["SD"]},
+                        timeout=None,
+                        expected_connection_id=3,
+                    ),
+                    call(
+                        "setSubscription",
+                        other.to_dict(),
+                        timeout=None,
+                        expected_connection_id=3,
+                    ),
+                ],
+            )
+
+
+class RuntimeSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.protocol = AsyncMock(spec_set=ProtocolPort)
+        self.sessions: asyncio.Queue[SessionEvent] = asyncio.Queue()
+        self.notifications: asyncio.Queue[ProtocolNotification] = asyncio.Queue()
+        self.protocol.next_session_event.side_effect = self.sessions.get
+        self.protocol.next_notification.side_effect = self.notifications.get
+        self.runtime = Runtime(self.protocol)
+        self.port = self.runtime.port
+        self.addAsyncCleanup(self.runtime.stop)
+        self.runtime.start()
+        self.sessions.put_nowait(connected(1))
+        await self.port.wait_until_ready(timeout=1)
+
+    async def test_future_notification_waits_and_late_rpc_cannot_change_new_state(
+        self,
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def late_read(*args: object, **kwargs: object) -> list[Channel]:
+            started.set()
+            await release.wait()
+            return [Channel("old")]
+
+        self.protocol.call.side_effect = late_read
+        seen: list[object] = []
+        self.port.on_typed("channelChanged", seen.append)
+        message = ProtocolNotification(
+            2, "channelChanged", {"id": "new"}, Channel("new")
+        )
+        async with asyncio.timeout(2):
+            read = asyncio.create_task(self.port.call("getChannels"))
+            await started.wait()
+            self.notifications.put_nowait(message)
+            while not self.notifications.empty():
+                await asyncio.sleep(0)
+            self.assertEqual(seen, [])
+            self.sessions.put_nowait(Disconnected(1, "gone", 0))
+            self.sessions.put_nowait(connected(2))
+            while not seen:
+                await asyncio.sleep(0)
+            self.assertEqual(seen, [Channel("new")])
+            release.set()
+            self.assertEqual(await read, [Channel("old")])
+            self.assertEqual(self.port.state.channels, (Channel("new"),))
+
+    async def test_restore_connection_error_aborts_remaining_steps(self) -> None:
+        self.protocol.call.side_effect = [
+            focused(),
+            meter("a"),
+            ConnectionError("stale"),
+            focused(),
+            meter("a"),
+        ]
+        await self.port.call("setSubscription", focused())
+        await self.port.call("setSubscription", meter("a"))
+        self.protocol.call.reset_mock()
+        async with asyncio.timeout(2):
+            self.sessions.put_nowait(Disconnected(1, "lost", 0))
+            self.sessions.put_nowait(connected(2))
+            while not self.protocol.call.await_count:
+                await asyncio.sleep(0)
+            self.assertFalse(self.port.is_ready)
+            self.protocol.call.assert_awaited_once_with(
+                "setSubscription", focused(), expected_connection_id=2
+            )
+            self.sessions.put_nowait(Disconnected(2, "gone", 0))
+            self.sessions.put_nowait(connected(3))
+            self.assertEqual(await self.port.wait_until_ready(), 3)
+            self.assertEqual(
+                self.protocol.call.await_args_list[1:],
+                [
+                    call("setSubscription", focused(), expected_connection_id=3),
+                    call("setSubscription", meter("a"), expected_connection_id=3),
+                ],
+            )
+
+    async def test_terminal_session_read_stops_the_runtime(self) -> None:
+        self.protocol.next_session_event.side_effect = MessagingStopped
+        self.sessions.put_nowait(Disconnected(1, "lost", 0))
+        async with asyncio.timeout(1):
+            while self.port.is_ready:
+                await asyncio.sleep(0)
+            with self.assertRaises(RuntimeStopped):
+                await self.port.wait_until_ready()
+
+    async def test_cancellation_and_timeout_are_not_retried_or_remembered(self) -> None:
+        started = asyncio.Event()
+
+        async def blocked(*args: object, **kwargs: object) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        self.protocol.call.side_effect = blocked
+        async with asyncio.timeout(2):
+            pending = asyncio.create_task(self.port.call("setSubscription", meter("a")))
+            await started.wait()
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+            self.protocol.call.side_effect = TimeoutError("deadline")
+            with self.assertRaisesRegex(TimeoutError, "deadline"):
+                await self.port.call("setPluginInfo", SetPluginInfoParams(["SD"]))
+            self.sessions.put_nowait(Disconnected(1, "lost", 0))
+            self.sessions.put_nowait(connected(2))
+            while self.port.connection_id != 2:
+                await asyncio.sleep(0)
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertEqual(self.protocol.call.await_count, 2)
+
+
+class RuntimeMessagingTests(unittest.IsolatedAsyncioTestCase):
+    """Run the real request and event paths up to the four transport ports."""
+
+    async def asyncSetUp(self) -> None:
+        self.outgoing: asyncio.Queue[Request] = asyncio.Queue()
+        self.incoming: asyncio.Queue[Incoming] = asyncio.Queue()
+        self.sessions: asyncio.Queue[SessionEvent] = asyncio.Queue()
+        self.notifications: asyncio.Queue[Notification] = asyncio.Queue(maxsize=1)
+        self.messaging = Messaging(
+            TransportPorts(
+                self.outgoing, self.incoming, self.notifications, self.sessions
+            ),
+            rpc_timeout=None,
+        )
+        self.runtime = Runtime(Protocol(self.messaging.port).port)
+        self.port = self.runtime.port
+        self.addAsyncCleanup(self.messaging.stop)
+        self.addAsyncCleanup(self.runtime.stop)
+        self.messaging.start()
+        self.runtime.start()
+        self.sessions.put_nowait(connected(1))
+        await self.port.wait_until_ready(timeout=1)
+
+    async def subscribe(self, params: SubscriptionUpdate) -> None:
+        pending = asyncio.create_task(self.port.call("setSubscription", params))
+        request = await self.outgoing.get()
+        self.incoming.put_nowait(Response(1, request.request_id, request.params))
+        self.assertEqual(await pending, params)
+
+    async def test_buffered_event_cannot_roll_back_a_newer_read(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        received = asyncio.Event()
+
+        async def slow(_: object) -> None:
+            started.set()
+            await release.wait()
+
+        self.port.on("custom", slow)
+        self.port.on("channelChanged", lambda _: received.set())
+        async with asyncio.timeout(2):
+            await self.notifications.put(Notification(1, "custom", {}))
+            await started.wait()
+            info = ResponseInfo()
+            read = asyncio.create_task(
+                self.port.call("getChannels", response_info=info)
+            )
+            request = await self.outgoing.get()
+            await self.notifications.put(
+                Notification(1, "channelChanged", {"id": "mic", "level": 0.1})
+            )
+            reply = Response(
+                1, request.request_id, {"channels": [{"id": "mic", "level": 0.8}]}
+            )
+            self.incoming.put_nowait(reply)
+            self.assertEqual(await read, [Channel("mic", level=0.8)])
+            self.assertEqual(info.received_at_ns, reply.received_at_ns)
+            release.set()
+            await received.wait()
+            self.assertEqual(self.port.state.channels, (Channel("mic", level=0.8),))
+            received.clear()
+            await self.notifications.put(
+                Notification(1, "channelChanged", {"id": "mic", "level": 0.4})
+            )
+            await received.wait()
+            self.assertEqual(self.port.state.channels, (Channel("mic", level=0.4),))
+
+    async def test_older_read_finishing_last_only_returns_to_its_caller(self) -> None:
+        async with asyncio.timeout(2):
+            older = asyncio.create_task(self.port.call("getMixes"))
+            first = await self.outgoing.get()
+            newer = asyncio.create_task(self.port.call("getMixes"))
+            second = await self.outgoing.get()
+            self.incoming.put_nowait(
+                Response(1, second.request_id, {"mixes": [{"id": "new"}]})
+            )
+            self.assertEqual(await newer, [Mix("new")])
+            self.incoming.put_nowait(
+                Response(1, first.request_id, {"mixes": [{"id": "old"}]})
+            )
+            self.assertEqual(await older, [Mix("old")])
+            self.assertEqual(self.port.state.mixes, (Mix("new"),))
+
+    async def test_newer_patch_processed_first_keeps_rest_of_full_snapshot(
+        self,
+    ) -> None:
+        processed = asyncio.Event()
+        self.port.on("channelChanged", lambda _: processed.set())
+        async with asyncio.timeout(2):
+            read = asyncio.create_task(self.port.call("getChannels"))
+            request = await self.outgoing.get()
+            # The response was decoded first, but its queue is serviced last.
+            response = Response(
+                1,
+                request.request_id,
+                {
+                    "channels": [
+                        {"id": "game"},
+                        {"id": "mic", "name": "Mic", "level": 0.1},
+                    ]
+                },
+            )
+            await self.notifications.put(
+                Notification(1, "channelChanged", {"id": "mic", "level": 0.8})
+            )
+            await processed.wait()
+            self.incoming.put_nowait(response)
+            self.assertEqual((await read)[1].level, 0.1)
+            self.assertEqual(
+                self.port.state.channels,
+                (Channel("game"), Channel("mic", name="Mic", level=0.8)),
+            )
+
+    async def test_reverse_confirmations_restore_last_success_per_setting(self) -> None:
+        async with asyncio.timeout(2):
+            enable = asyncio.create_task(self.port.call("setSubscription", focused()))
+            first = await self.outgoing.get()
+            disable = asyncio.create_task(
+                self.port.call("setSubscription", focused(False))
+            )
+            second = await self.outgoing.get()
+            plugin1 = asyncio.create_task(
+                self.port.call("setPluginInfo", SetPluginInfoParams(["old"]))
+            )
+            third = await self.outgoing.get()
+            plugin2 = asyncio.create_task(
+                self.port.call("setPluginInfo", SetPluginInfoParams(["new"]))
+            )
+            fourth = await self.outgoing.get()
+            for request in (fourth, third, second, first):
+                result = {} if request.method == "setPluginInfo" else request.params
+                self.incoming.put_nowait(Response(1, request.request_id, result))
+            await asyncio.gather(enable, disable, plugin1, plugin2)
+            self.sessions.put_nowait(Disconnected(1, "lost", 4))
+            self.sessions.put_nowait(connected(2))
+            restored = await self.outgoing.get()
+            self.assertEqual(
+                restored, Request(2, 1, "setPluginInfo", {"connectedDevices": ["new"]})
+            )
+            self.incoming.put_nowait(Response(2, 1, {}))
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertTrue(self.outgoing.empty())
+
+    async def test_target_removal_only_supersedes_earlier_meter_requests(self) -> None:
+        async with asyncio.timeout(2):
+            old = asyncio.create_task(self.port.call("setSubscription", meter("old")))
+            first = await self.outgoing.get()
+            remove = asyncio.create_task(
+                self.port.call("setSubscription", meter(None, False))
+            )
+            second = await self.outgoing.get()
+            new = asyncio.create_task(self.port.call("setSubscription", meter("new")))
+            third = await self.outgoing.get()
+            for request in (third, second, first):
+                self.incoming.put_nowait(
+                    Response(1, request.request_id, request.params)
+                )
+            await asyncio.gather(old, remove, new)
+            self.sessions.put_nowait(Disconnected(1, "lost", 3))
+            self.sessions.put_nowait(connected(2))
+            restored = await self.outgoing.get()
+            self.assertEqual(
+                restored, Request(2, 1, "setSubscription", meter("new").to_dict())
+            )
+            self.incoming.put_nowait(Response(2, 1, restored.params))
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertTrue(self.outgoing.empty())
+
+    async def test_failed_disable_does_not_supersede_a_pending_enable(self) -> None:
+        async with asyncio.timeout(2):
+            enable = asyncio.create_task(self.port.call("setSubscription", meter("a")))
+            first = await self.outgoing.get()
+            disable = asyncio.create_task(
+                self.port.call("setSubscription", meter("a", False))
+            )
+            second = await self.outgoing.get()
+            self.incoming.put_nowait(
+                Response(1, second.request_id, error={"code": -1, "message": "refused"})
+            )
+            with self.assertRaises(RpcError):
+                await disable
+            self.incoming.put_nowait(Response(1, first.request_id, first.params))
+            await enable
+            self.sessions.put_nowait(Disconnected(1, "lost", 2))
+            self.sessions.put_nowait(connected(2))
+            restored = await self.outgoing.get()
+            self.assertEqual(
+                restored, Request(2, 1, "setSubscription", meter("a").to_dict())
+            )
+            self.incoming.put_nowait(Response(2, 1, restored.params))
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+
+    async def test_confirmation_immediately_before_disconnect_is_restored(self) -> None:
+        async with asyncio.timeout(2):
+            pending = asyncio.create_task(self.port.call("setSubscription", focused()))
+            request = await self.outgoing.get()
+            self.incoming.put_nowait(Response(1, request.request_id, request.params))
+            self.sessions.put_nowait(Disconnected(1, "lost", 1))
+            self.sessions.put_nowait(connected(2))
+            self.assertEqual(await pending, focused())
+            while self.port.connection_id != 2 or (
+                not self.port.is_ready and self.outgoing.empty()
+            ):
+                await asyncio.sleep(0)
+            self.assertFalse(self.port.is_ready)
+            restored = self.outgoing.get_nowait()
+            self.assertEqual(
+                restored, Request(2, 1, "setSubscription", focused().to_dict())
+            )
+            self.incoming.put_nowait(Response(2, 1, restored.params))
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+
+    async def test_loss_during_restore_defers_events_and_restarts_on_new_id(
+        self,
+    ) -> None:
+        received: list[object] = []
+        self.port.on_typed("channelChanged", received.append)
+        self.port.on("channelChanged", received.append)
+        async with asyncio.timeout(2):
+            await self.subscribe(focused())
+            await self.subscribe(meter("mic"))
+            self.sessions.put_nowait(Disconnected(1, "lost", 2))
+            self.sessions.put_nowait(connected(2))
+            first = await self.outgoing.get()
+            self.assertEqual(
+                first, Request(2, 1, "setSubscription", focused().to_dict())
+            )
+            self.assertFalse(self.port.is_ready)
+            waiter = asyncio.create_task(self.port.wait_until_ready())
+            self.notifications.put_nowait(
+                Notification(2, "channelChanged", {"id": "stale"})
+            )
+            while not self.notifications.empty():
+                await asyncio.sleep(0)
+            self.assertEqual(received, [])
+            with self.assertRaises(ConnectionError):
+                await self.port.call("getChannels")
+            self.assertTrue(self.outgoing.empty())
+            self.sessions.put_nowait(Disconnected(2, "lost again", 0))
+            self.sessions.put_nowait(ConnectionFailed("offline"))
+            self.sessions.put_nowait(connected(3))
+            retry = await self.outgoing.get()
+            self.assertEqual(
+                retry, Request(3, 1, "setSubscription", focused().to_dict())
+            )
+            self.assertFalse(waiter.done())
+            self.incoming.put_nowait(Response(3, 1, retry.params))
+            second = await self.outgoing.get()
+            self.assertEqual(
+                second, Request(3, 2, "setSubscription", meter("mic").to_dict())
+            )
+            self.notifications.put_nowait(
+                Notification(3, "channelChanged", {"id": "mic"})
+            )
+            self.assertFalse(self.port.is_ready)
+            self.assertEqual(self.port.state.channels, ())
+            self.incoming.put_nowait(Response(3, 2, second.params))
+            self.assertEqual(await waiter, 3)
+            while len(received) < 2:
+                await asyncio.sleep(0)
+            self.assertEqual(received, [Channel("mic"), {"id": "mic"}])
+            self.assertEqual(self.port.state.channels, (Channel("mic"),))
+
+    async def test_blocked_handler_does_not_block_replies_or_reconnection(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        delivered: list[object] = []
+
+        async def blocked(_: object) -> None:
+            started.set()
+            await release.wait()
+
+        self.port.on_typed("channelChanged", blocked)
+        self.port.on("channelChanged", delivered.append)
+        async with asyncio.timeout(2):
+            self.notifications.put_nowait(
+                Notification(1, "channelChanged", {"id": "old"})
+            )
+            await started.wait()
+            self.notifications.put_nowait(
+                Notification(1, "channelChanged", {"id": "queued"})
+            )
+            read = asyncio.create_task(self.port.call("getChannels"))
+            first = await self.outgoing.get()
+            update = asyncio.create_task(
+                self.port.call("setChannel", ChannelUpdate("mic", level=0.1))
+            )
+            await self.outgoing.get()
+            self.incoming.put_nowait(
+                Response(1, first.request_id, {"channels": [{"id": "mic"}]})
+            )
+            self.sessions.put_nowait(Disconnected(1, "lost", 1))
+            self.sessions.put_nowait(connected(2))
+            self.assertEqual(await read, [Channel("mic")])
+            with self.assertRaises(ConnectionError):
+                await update
+            while self.port.connection_id != 2:
+                await asyncio.sleep(0)
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertTrue(self.outgoing.empty())
+            release.set()
+            await self.notifications.put(
+                Notification(2, "channelChanged", {"id": "new"})
+            )
+            while {"id": "new"} not in delivered:
+                await asyncio.sleep(0)
+            self.assertEqual(delivered, [{"id": "new"}])
+            self.assertEqual(self.port.state.channels, (Channel("new"),))
+
+    async def test_failed_rpc_is_not_remembered_or_replayed(self) -> None:
+        async with asyncio.timeout(2):
+            pending = asyncio.create_task(self.port.call("setSubscription", focused()))
+            request = await self.outgoing.get()
+            self.incoming.put_nowait(
+                Response(
+                    1, request.request_id, error={"code": -1, "message": "refused"}
+                )
+            )
+            with self.assertRaises(RpcError):
+                await pending
+            self.sessions.put_nowait(Disconnected(1, "lost", 1))
+            self.sessions.put_nowait(connected(2))
+            while self.port.connection_id != 2:
+                await asyncio.sleep(0)
+            self.assertEqual(await self.port.wait_until_ready(), 2)
+            self.assertTrue(self.outgoing.empty())
+
+    async def test_stopping_runtime_leaves_messaging_available(self) -> None:
+        async with asyncio.timeout(2):
+            await self.runtime.stop()
+            pending = asyncio.create_task(self.messaging.port.call("other"))
+            request = await self.outgoing.get()
+            self.incoming.put_nowait(Response(1, request.request_id, "OK"))
+            self.assertEqual(await pending, "OK")

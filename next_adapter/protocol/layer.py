@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import monotonic_ns
 from typing import Literal, NewType, cast, overload
 from typing import Protocol as TypingProtocol
 
@@ -23,8 +24,16 @@ from wavelink_adapter.models import (
     WaveLinkSchemaError,
 )
 
-from ..messaging import JsonValue, MessagingPort, Notification, SessionEvent
+from ..messaging import (
+    Connected,
+    JsonValue,
+    MessagingPort,
+    Notification,
+    ResponseInfo,
+    SessionEvent,
+)
 from .contracts import (
+    GET_APPLICATION_INFO,
     METHOD_REGISTRY,
     AddToChannelParams,
     MethodResult,
@@ -59,14 +68,17 @@ class ProtocolNotification:
     method: str
     params: JsonValue
     event: WaveLinkEvent | None
+    received_at_ns: int = field(
+        default_factory=monotonic_ns, compare=False, kw_only=True
+    )
 
 
 # A plain str overload would also accept malformed calls to known methods.
 DynamicMethod = NewType("DynamicMethod", str)
 
 
-class ProtocolPort(TypingProtocol):
-    """Typed RPC calls and event reads available to Runtime."""
+class WaveLinkCalls(TypingProtocol):
+    """Typed Wave Link operations shared by the Protocol and Runtime ports."""
 
     @overload
     async def call(
@@ -76,6 +88,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> ApplicationInfo: ...
 
     @overload
@@ -86,6 +99,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> list[Channel]: ...
 
     @overload
@@ -96,6 +110,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> list[Mix]: ...
 
     @overload
@@ -106,6 +121,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> list[InputDevice]: ...
 
     @overload
@@ -116,6 +132,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> OutputDevices: ...
 
     @overload
@@ -126,6 +143,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> PluginInfoResult: ...
 
     @overload
@@ -136,6 +154,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> InputDeviceUpdate: ...
 
     @overload
@@ -146,6 +165,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> OutputDeviceUpdateResult: ...
 
     @overload
@@ -156,6 +176,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> ChannelUpdate: ...
 
     @overload
@@ -166,6 +187,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> MixUpdate: ...
 
     @overload
@@ -176,6 +198,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> Channel: ...
 
     @overload
@@ -186,6 +209,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> SubscriptionUpdate: ...
 
     @overload
@@ -196,6 +220,7 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> MethodResult | JsonValue: ...
 
     # Keep an async signature for consumers that inspect or mock the port.
@@ -206,11 +231,30 @@ class ProtocolPort(TypingProtocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> MethodResult | JsonValue: ...
+
+
+class ProtocolPort(WaveLinkCalls, TypingProtocol):
+    """Typed RPC calls and event reads available to Runtime."""
 
     async def next_notification(self) -> ProtocolNotification: ...
 
     async def next_session_event(self) -> SessionEvent: ...
+
+
+def _decode_result(method: str, result: JsonValue, params: JsonValue) -> MethodResult:
+    try:
+        return METHOD_REGISTRY[method].decode_result(result, params)
+    except (WaveLinkSchemaError, OverflowError, RecursionError) as exc:
+        raise ContractError(method, "result", str(exc)) from exc
+
+
+def application_info_from_probe(connection: Connected) -> ApplicationInfo:
+    """Decode the probe as a getApplicationInfo result without a second RPC."""
+    info = _decode_result(GET_APPLICATION_INFO, connection.result, None)
+    assert isinstance(info, ApplicationInfo)
+    return info
 
 
 @dataclass(frozen=True)
@@ -227,6 +271,7 @@ class _ProtocolPort:
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> MethodResult | JsonValue:
         """Validate one registered operation or pass through an unregistered JSON call."""
         contract = METHOD_REGISTRY.get(method)
@@ -242,7 +287,15 @@ class _ProtocolPort:
             except (WaveLinkSchemaError, OverflowError, RecursionError) as exc:
                 raise ContractError(method, "params", str(exc)) from exc
 
-        if expected_connection_id is None:
+        if response_info is not None:
+            result = await self._messaging.call(
+                method,
+                payload,
+                timeout=timeout,
+                expected_connection_id=expected_connection_id,
+                response_info=response_info,
+            )
+        elif expected_connection_id is None:
             result = await self._messaging.call(method, payload, timeout=timeout)
         else:
             result = await self._messaging.call(
@@ -253,10 +306,7 @@ class _ProtocolPort:
             )
         if contract is None:
             return result
-        try:
-            return contract.decode_result(result, payload)
-        except (WaveLinkSchemaError, OverflowError, RecursionError) as exc:
-            raise ContractError(method, "result", str(exc)) from exc
+        return _decode_result(method, result, payload)
 
     async def next_notification(self) -> ProtocolNotification:
         """Read one notification, retaining raw data even on a contract error."""
@@ -267,7 +317,13 @@ class _ProtocolPort:
             raise ContractError(
                 raw.method, "params", str(exc), notification=raw
             ) from exc
-        return ProtocolNotification(raw.connection_id, raw.method, raw.params, event)
+        return ProtocolNotification(
+            raw.connection_id,
+            raw.method,
+            raw.params,
+            event,
+            received_at_ns=raw.received_at_ns,
+        )
 
     async def next_session_event(self) -> SessionEvent:
         """Relay the original connection transition and probe data to Runtime."""

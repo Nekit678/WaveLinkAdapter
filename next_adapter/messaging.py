@@ -35,10 +35,18 @@ __all__ = [
     "MessagingStopped",
     "Notification",
     "RequestError",
+    "ResponseInfo",
     "RpcError",
     "SendError",
     "SessionEvent",
 ]
+
+
+@dataclass(slots=True)
+class ResponseInfo:
+    """Local receipt time of a successful RPC reply. Use one instance per call."""
+
+    received_at_ns: int | None = None
 
 
 class MessagingPort(Protocol):
@@ -51,6 +59,7 @@ class MessagingPort(Protocol):
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> JsonValue: ...
 
     async def next_notification(self) -> Notification: ...
@@ -71,12 +80,14 @@ class _MessagingPort:
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> JsonValue:
         return await self._messaging.call(
             method,
             params,
             timeout=timeout,
             expected_connection_id=expected_connection_id,
+            response_info=response_info,
         )
 
     async def next_notification(self) -> Notification:
@@ -199,10 +210,15 @@ class Messaging:
         *,
         timeout: float | None = None,
         expected_connection_id: int | None = None,
+        response_info: ResponseInfo | None = None,
     ) -> JsonValue:
         """Submit once, optionally binding a sequence of calls to one connection."""
         if not isinstance(method, str) or not method:
             raise ValueError("method must be a non-empty string")
+        if response_info is not None:
+            if not isinstance(response_info, ResponseInfo):
+                raise TypeError("response_info must be ResponseInfo or None")
+            response_info.received_at_ns = None
         _validate_timeout(timeout)
         if expected_connection_id is not None and (
             type(expected_connection_id) is not int or expected_connection_id < 1
@@ -255,6 +271,8 @@ class Messaging:
             raise SendError(request, message.reason)
         if message.error is not None:
             raise RpcError(request, message.error)
+        if response_info is not None:
+            response_info.received_at_ns = message.received_at_ns
         return message.result
 
     async def next_session_event(self) -> SessionEvent:
