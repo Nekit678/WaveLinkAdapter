@@ -223,6 +223,44 @@ class MessagingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await new, "second")
             self.assertTrue(self.outgoing.requests.empty())
 
+    async def test_rejects_stale_calls_before_allocating_an_id(self) -> None:
+        async with asyncio.timeout(2):
+            port = self.messaging.port
+            await self.connect(7)
+            lost = Disconnected(7, "lost", 0)
+            connected = Connected(8, "local", None)
+            await self.sessions.put(lost)
+            await self.sessions.put(connected)
+            while not self.sessions.empty():
+                await asyncio.sleep(0)
+
+            with self.assertRaises(ConnectionError):
+                await port.call("restore")
+            self.assertEqual(await port.next_session_event(), lost)
+            with self.assertRaises(ConnectionError):
+                await port.call("restore")
+            self.assertEqual(await port.next_session_event(), connected)
+            with self.assertRaisesRegex(ConnectionError, "7.*8"):
+                await port.call("restore", expected_connection_id=7)
+            self.assertTrue(self.outgoing.requests.empty())
+
+            task = asyncio.create_task(port.call("restore", expected_connection_id=8))
+            self.assertEqual(
+                await self.outgoing.requests.get(), Request(8, 1, "restore")
+            )
+            await self.incoming.put(Response(8, 1, True))
+            self.assertIs(await task, True)
+
+    async def test_expected_connection_id_must_be_a_positive_integer(self) -> None:
+        await self.connect()
+        for value in (0, -1, True):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ValueError, "expected_connection_id"),
+            ):
+                await self.messaging.call("bad", expected_connection_id=value)
+        self.assertTrue(self.outgoing.requests.empty())
+
     async def test_timeout_and_cancel_during_admission_and_after_enqueue(self) -> None:
         async with asyncio.timeout(2):
             await self.connect()

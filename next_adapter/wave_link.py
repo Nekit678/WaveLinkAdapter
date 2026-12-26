@@ -8,7 +8,8 @@ import os
 from collections.abc import Iterator
 from pathlib import Path
 
-from .transport import JsonValue, Probe
+from .protocol.contracts import GET_APPLICATION_INFO, validate_application
+from .transport import Probe
 
 _logger = logging.getLogger(__name__)
 
@@ -52,14 +53,4 @@ def discover_addresses(host: str = "127.0.0.1") -> list[str]:
     return [f"ws://{host}:{port}" for port in dict.fromkeys(ports)]
 
 
-def _validate_application(result: JsonValue) -> None:
-    if not isinstance(result, dict) or result.get("appID") != "EWL":
-        raise ValueError("Unexpected appID")
-    revision = result.get("interfaceRevision")
-    if isinstance(revision, str) and revision.isdecimal():
-        revision = int(revision)
-    if type(revision) is not int or revision < 1:
-        raise ValueError("Invalid interfaceRevision")
-
-
-WAVE_LINK_PROBE = Probe("getApplicationInfo", _validate_application)
+WAVE_LINK_PROBE = Probe(GET_APPLICATION_INFO, validate_application)

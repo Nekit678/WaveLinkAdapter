@@ -45,7 +45,12 @@ class MessagingPort(Protocol):
     """RPC and event operations available to the Protocol layer."""
 
     async def call(
-        self, method: str, params: JsonValue = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: JsonValue = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
     ) -> JsonValue: ...
 
     async def next_notification(self) -> Notification: ...
@@ -60,9 +65,19 @@ class _MessagingPort:
     _messaging: MessagingPort
 
     async def call(
-        self, method: str, params: JsonValue = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: JsonValue = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
     ) -> JsonValue:
-        return await self._messaging.call(method, params, timeout=timeout)
+        return await self._messaging.call(
+            method,
+            params,
+            timeout=timeout,
+            expected_connection_id=expected_connection_id,
+        )
 
     async def next_notification(self) -> Notification:
         return await self._messaging.next_notification()
@@ -141,6 +156,7 @@ class Messaging:
         self._stopped = False
         self._transport_closed = False
         self._connection_id: int | None = None
+        self._last_delivered_connection_id: int | None = None
         self._next_id = 1
         self._pending: dict[tuple[int, int], _Pending] = {}
         self._events: asyncio.Queue[SessionEvent] = asyncio.Queue(maxsize=256)
@@ -177,16 +193,37 @@ class Messaging:
                 self._task.result()
 
     async def call(
-        self, method: str, params: JsonValue = None, *, timeout: float | None = None
+        self,
+        method: str,
+        params: JsonValue = None,
+        *,
+        timeout: float | None = None,
+        expected_connection_id: int | None = None,
     ) -> JsonValue:
-        """Submit once on the current connection and return the raw JSON result."""
+        """Submit once, optionally binding a sequence of calls to one connection."""
         if not isinstance(method, str) or not method:
             raise ValueError("method must be a non-empty string")
         _validate_timeout(timeout)
+        if expected_connection_id is not None and (
+            type(expected_connection_id) is not int or expected_connection_id < 1
+        ):
+            raise ValueError("expected_connection_id must be a positive integer")
         if self._stopped:
             raise MessagingStopped
         if self._connection_id is None:
             raise ConnectionError("No active connection")
+        # The session reader may still be processing the previous Connected.
+        # Check before allocating an ID, without yielding before Request captures it.
+        if expected_connection_id is None:
+            expected_connection_id = self._last_delivered_connection_id
+        if (
+            expected_connection_id is not None
+            and expected_connection_id != self._connection_id
+        ):
+            raise ConnectionError(
+                f"{method} expected connection {expected_connection_id}, "
+                f"active connection is {self._connection_id}"
+            )
 
         loop = asyncio.get_running_loop()
         duration = self._rpc_timeout if timeout is None else timeout
@@ -230,7 +267,10 @@ class Messaging:
                 raise ConnectionError("Messaging has not started")
             self._event_available.clear()
             await self._event_available.wait()
-        return self._events.get_nowait()
+        event = self._events.get_nowait()
+        if isinstance(event, Connected):
+            self._last_delivered_connection_id = event.connection_id
+        return event
 
     async def next_notification(self) -> Notification:
         """Read on demand, leaving notification buffering and overflow to Transport."""
